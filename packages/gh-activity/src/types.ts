@@ -214,13 +214,16 @@ export interface ActivityWarning {
   message: string;
 }
 
-export interface DayWindow {
-  date: string;
-  timeZone: string;
+export interface TimeWindow {
   startIso: string;
   endIso: string;
   startMs: number;
   endMs: number;
+}
+
+export interface DayWindow extends TimeWindow {
+  date: string;
+  timeZone: string;
 }
 
 export interface DailyActivityResult {

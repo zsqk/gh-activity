@@ -24,7 +24,7 @@ export {
   type GraphQLErrorItem,
   type RateLimitInfo,
 } from "./errors.ts";
-export { resolveDayWindow } from "./time.ts";
+export { resolveDayWindow, resolveTimeWindow } from "./time.ts";
 export {
   extractMetaUpdates,
   replaySetMetaChanges,
@@ -65,4 +65,5 @@ export type {
   MetaDelta,
   MetaField,
   MetaValue,
+  TimeWindow,
 } from "./types.ts";

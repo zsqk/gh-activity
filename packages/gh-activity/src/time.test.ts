@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ValidationError } from "./errors.ts";
-import { resolveDayWindow } from "./time.ts";
+import { resolveDayWindow, resolveTimeWindow } from "./time.ts";
 
 describe("resolveDayWindow", () => {
   it("converts Asia/Singapore natural day to exact UTC boundaries", () => {
@@ -36,6 +36,41 @@ describe("resolveDayWindow", () => {
     assert.throws(() => resolveDayWindow("2026-02-30"), ValidationError);
     assert.throws(
       () => resolveDayWindow("2026-12-22", "Mars/Phobos"),
+      ValidationError,
+    );
+  });
+});
+
+describe("resolveTimeWindow", () => {
+  it("parses ISO strings and Date objects and defaults until to nowMs", () => {
+    const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+    const w1 = resolveTimeWindow({
+      since: "2026-12-22T00:00:00Z",
+      nowMs,
+    });
+    assert.equal(w1.startIso, "2026-12-22T00:00:00.000Z");
+    assert.equal(w1.endIso, "2026-12-22T12:00:00.000Z");
+    assert.equal(w1.endMs, nowMs);
+
+    const w2 = resolveTimeWindow({
+      since: new Date("2026-12-21T00:00:00.000Z"),
+      until: new Date("2026-12-21T06:00:00.000Z"),
+    });
+    assert.equal(w2.startIso, "2026-12-21T00:00:00.000Z");
+    assert.equal(w2.endIso, "2026-12-21T06:00:00.000Z");
+  });
+
+  it("rejects invalid timestamps and reversed windows", () => {
+    assert.throws(
+      () => resolveTimeWindow({ since: "not-a-date" }),
+      ValidationError,
+    );
+    assert.throws(
+      () =>
+        resolveTimeWindow({
+          since: "2026-12-22T12:00:00.000Z",
+          until: "2026-12-22T10:00:00.000Z",
+        }),
       ValidationError,
     );
   });
