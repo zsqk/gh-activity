@@ -53,6 +53,40 @@ export const clientConfigSchema = z.object({
   includeProjects: z.boolean().optional(),
 });
 
+const timestampInput = z.union([nonEmptyString, z.date()]);
+
+const issueOrPrActivityBaseFields = {
+  since: timestampInput,
+  until: timestampInput.optional(),
+  actor: nonEmptyString.optional(),
+  org: nonEmptyString.optional(),
+  includeProjects: z.boolean().optional(),
+};
+
+export const issueOrPrActivityQuerySchema = z.union([
+  z.object({
+    ...issueOrPrActivityBaseFields,
+    id: nonEmptyString,
+    number: z.undefined().optional(),
+    repo: z.undefined().optional(),
+  }),
+  z.object({
+    ...issueOrPrActivityBaseFields,
+    id: z.undefined().optional(),
+    number: z.number().int().positive(),
+    repo: nonEmptyString.optional(),
+  }),
+]);
+
+export const nodesActivityQuerySchema = z.object({
+  ids: z.array(nonEmptyString).min(1, "ids must contain at least one node ID"),
+  since: timestampInput,
+  until: timestampInput.optional(),
+  actor: nonEmptyString.optional(),
+  org: nonEmptyString.optional(),
+  includeProjects: z.boolean().optional(),
+});
+
 export const dailyActivityQuerySchema = z.object({
   org: nonEmptyString.optional(),
   username: nonEmptyString,

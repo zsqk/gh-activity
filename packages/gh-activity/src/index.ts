@@ -1,5 +1,7 @@
 export {
   createGitHubActivityClient,
+  getIssueOrPrActivity,
+  getNodesActivity,
   getUserDailyActivity,
 } from "./aggregator.ts";
 export {
@@ -51,6 +53,8 @@ export type {
   DailyActivityQuery,
   DailyActivityResult,
   DayWindow,
+  GetIssueOrPrActivityOptions,
+  GetNodesActivityOptions,
   GetUserDailyActivityOptions,
   GitHubActionsAuthConfig,
   GitHubActivityAuthConfig,
@@ -59,11 +63,18 @@ export type {
   GitHubAppAuthConfig,
   GitHubFineGrainedPatAuthConfig,
   GitHubTokenAuthConfig,
+  IssueOrPrActivityBaseQuery,
+  IssueOrPrActivityEvent,
+  IssueOrPrActivityQuery,
+  IssueOrPrActivityResult,
   IssueOrPrBodyEditedEvent,
   IssueOrPrCreatedEvent,
   IssueOrPrMetaUpdatedEvent,
+  IssueOrPrTarget,
   MetaDelta,
   MetaField,
   MetaValue,
+  NodesActivityQuery,
+  NodesActivityResult,
   TimeWindow,
 } from "./types.ts";

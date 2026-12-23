@@ -77,6 +77,77 @@ export interface GitHubActivityClientConfig {
   now?: () => number;
 }
 
+export interface IssueOrPrActivityBaseQuery {
+  /** Inclusive start of the activity window (ISO 8601 string or Date). */
+  since: string | Date;
+  /** Inclusive end of the activity window (ISO 8601 string or Date). Defaults to current time. */
+  until?: string | Date;
+  /**
+   * Optional GitHub actor login filter (case-insensitive).
+   * When omitted, events from all actors within [since, until] are returned.
+   */
+  actor?: string;
+  /**
+   * Optional GitHub organization/owner login used for GitHub App installation lookup
+   * or owner-scoped token selection.
+   */
+  org?: string;
+  /** Override client-level includeProjects setting for this query. */
+  includeProjects?: boolean;
+  /** Optional AbortSignal for canceling in-flight requests. */
+  signal?: AbortSignal;
+}
+
+export type IssueOrPrTarget =
+  | {
+      /** GitHub GraphQL Global Node ID of an Issue or PullRequest (e.g. "I_kwDO..." or "PR_kwDO..."). */
+      id: string;
+      number?: undefined;
+      repo?: undefined;
+    }
+  | {
+      /** Issue or Pull Request number within the target repository (e.g. 42). */
+      number: number;
+      /**
+       * Target repository in `"owner/repo"` format (or bare `"repo"` when `org` / `auth.owner` is set).
+       * Optional in `"github-actions"` mode when `repository` or `GITHUB_REPOSITORY` is available.
+       */
+      repo?: string;
+      id?: undefined;
+    };
+
+export type IssueOrPrActivityQuery = IssueOrPrActivityBaseQuery &
+  IssueOrPrTarget;
+
+export interface NodesActivityQuery {
+  /** One or more GitHub GraphQL Global Node IDs of Issues and/or PullRequests. */
+  ids: readonly string[];
+  /** Inclusive start of the activity window (ISO 8601 string or Date). */
+  since: string | Date;
+  /** Inclusive end of the activity window (ISO 8601 string or Date). Defaults to current time. */
+  until?: string | Date;
+  /**
+   * Optional GitHub actor login filter (case-insensitive).
+   * When omitted, events from all actors within [since, until] are returned.
+   */
+  actor?: string;
+  /**
+   * Optional GitHub organization/owner login used for GitHub App installation lookup
+   * or owner-scoped token selection.
+   */
+  org?: string;
+  /** Override client-level includeProjects setting for this query. */
+  includeProjects?: boolean;
+  /** Optional AbortSignal for canceling in-flight requests. */
+  signal?: AbortSignal;
+}
+
+export type GetIssueOrPrActivityOptions = GitHubActivityClientConfig &
+  IssueOrPrActivityQuery;
+
+export type GetNodesActivityOptions = GitHubActivityClientConfig &
+  NodesActivityQuery;
+
 export interface DailyActivityQuery {
   /**
    * Target GitHub organization or user owner login.
@@ -201,13 +272,15 @@ export type BranchCommitsPushedEvent = {
   commits: BranchPushCommit[];
 };
 
-export type DailyActivityEvent =
+export type IssueOrPrActivityEvent =
   | IssueOrPrCreatedEvent
   | IssueOrPrBodyEditedEvent
   | IssueOrPrMetaUpdatedEvent
   | CommentCreatedEvent
-  | CommentEditedEvent
-  | BranchCommitsPushedEvent;
+  | CommentEditedEvent;
+
+export type DailyActivityEvent =
+  IssueOrPrActivityEvent | BranchCommitsPushedEvent;
 
 export interface ActivityWarning {
   code:
@@ -232,6 +305,42 @@ export interface DayWindow extends TimeWindow {
   timeZone: string;
 }
 
+export interface IssueOrPrActivityResult {
+  id: string;
+  kind: "issue" | "pull_request";
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  actor?: string;
+  window: {
+    startIso: string;
+    endIso: string;
+  };
+  events: IssueOrPrActivityEvent[];
+  meta: {
+    fetchedEditNodes: number;
+    warnings: ActivityWarning[];
+  };
+}
+
+export interface NodesActivityResult {
+  ids: string[];
+  actor?: string;
+  window: {
+    startIso: string;
+    endIso: string;
+  };
+  items: IssueOrPrActivityResult[];
+  events: IssueOrPrActivityEvent[];
+  meta: {
+    requestedNodes: number;
+    resolvedNodes: number;
+    fetchedEditNodes: number;
+    warnings: ActivityWarning[];
+  };
+}
+
 export interface DailyActivityResult {
   org: string;
   username: string;
@@ -251,5 +360,9 @@ export interface DailyActivityResult {
 }
 
 export interface GitHubActivityClient {
+  getIssueOrPrActivity(
+    query: IssueOrPrActivityQuery,
+  ): Promise<IssueOrPrActivityResult>;
+  getNodesActivity(query: NodesActivityQuery): Promise<NodesActivityResult>;
   getUserDailyActivity(query: DailyActivityQuery): Promise<DailyActivityResult>;
 }
