@@ -22,26 +22,41 @@ export interface SetMetaChange {
 export interface ReplaySetMetaChangesParams {
   currentItems: readonly string[];
   eventsSinceStart: readonly SetMetaTimelineEvent[];
-  targetUser: string;
+  /** Optional target actor login (case-insensitive). Omit to include all actors. */
+  targetUser?: string;
   startMs: number;
   endMs: number;
 }
 
-/**
- * Reconstructs before/after set snapshots for labels, assignees, or reviewers
- * by replaying all timeline events from "now" backwards to startIso.
- */
-export function replaySetMetaChanges(
+interface InternalSetMetaChange extends SetMetaChange {
+  actor?: string;
+}
+
+function matchesActor(
+  actorLogin: string | null | undefined,
+  normalizedTarget: string | undefined,
+): boolean {
+  if (normalizedTarget === undefined) {
+    return true;
+  }
+  return (
+    actorLogin !== null &&
+    actorLogin !== undefined &&
+    actorLogin.toLowerCase() === normalizedTarget
+  );
+}
+
+function replaySetMetaChangesInternal(
   params: ReplaySetMetaChangesParams,
-): SetMetaChange[] {
-  const normalizedTarget = params.targetUser.toLowerCase();
+): InternalSetMetaChange[] {
+  const normalizedTarget = params.targetUser?.toLowerCase();
 
   const descEvents = params.eventsSinceStart
     .map((event, index) => ({ event, index, ts: Date.parse(event.createdAt) }))
     .sort((a, b) => b.ts - a.ts || b.index - a.index);
 
   const workingSet = new Set(params.currentItems);
-  const matched: SetMetaChange[] = [];
+  const matched: InternalSetMetaChange[] = [];
 
   for (const { event, ts } of descEvents) {
     if (!event.item) {
@@ -65,12 +80,13 @@ export function replaySetMetaChanges(
     }
 
     if (
-      event.actorLogin?.toLowerCase() === normalizedTarget &&
+      matchesActor(event.actorLogin, normalizedTarget) &&
       ts >= params.startMs &&
       ts <= params.endMs
     ) {
       matched.push({
         occurredAt: event.createdAt,
+        ...(event.actorLogin ? { actor: event.actorLogin } : {}),
         delta: { op: event.op, value: event.item },
         before,
         after,
@@ -79,6 +95,23 @@ export function replaySetMetaChanges(
   }
 
   return matched.reverse();
+}
+
+/**
+ * Reconstructs before/after set snapshots for labels, assignees, or reviewers
+ * by replaying all timeline events from "now" backwards to startIso.
+ */
+export function replaySetMetaChanges(
+  params: ReplaySetMetaChangesParams,
+): SetMetaChange[] {
+  return replaySetMetaChangesInternal(params).map(
+    ({ occurredAt, delta, before, after }) => ({
+      occurredAt,
+      delta,
+      before,
+      after,
+    }),
+  );
 }
 
 interface RawMilestoneEvent {
@@ -102,16 +135,17 @@ interface NormalizedMilestoneChange {
 function replayMilestoneChanges(params: {
   currentMilestone: string | null;
   events: readonly RawMilestoneEvent[];
-  targetUser: string;
+  targetUser?: string;
   startMs: number;
   endMs: number;
 }): Array<{
   occurredAt: string;
+  actor?: string;
   delta: MetaDelta;
   before: string | null;
   after: string | null;
 }> {
-  const normalizedTarget = params.targetUser.toLowerCase();
+  const normalizedTarget = params.targetUser?.toLowerCase();
   const ascEvents = [...params.events].sort(
     (a, b) => a.ts - b.ts || a.index - b.index,
   );
@@ -179,6 +213,7 @@ function replayMilestoneChanges(params: {
   let workingMilestone = params.currentMilestone;
   const matched: Array<{
     occurredAt: string;
+    actor?: string;
     delta: MetaDelta;
     before: string | null;
     after: string | null;
@@ -212,12 +247,13 @@ function replayMilestoneChanges(params: {
     }
 
     if (
-      change.actorLogin?.toLowerCase() === normalizedTarget &&
+      matchesActor(change.actorLogin, normalizedTarget) &&
       change.ts >= params.startMs &&
       change.ts <= params.endMs
     ) {
       matched.push({
         occurredAt: change.createdAt,
+        ...(change.actorLogin ? { actor: change.actorLogin } : {}),
         delta,
         before,
         after,
@@ -248,7 +284,8 @@ export interface ExtractMetaUpdatesParams {
   currentReviewers?: readonly string[];
   currentMilestone: string | null;
   timelineNodes: readonly RawTimelineNode[];
-  targetUser: string;
+  /** Optional target actor login (case-insensitive). Omit to include all actors. */
+  targetUser?: string;
   startMs: number;
   endMs: number;
 }
@@ -256,7 +293,7 @@ export interface ExtractMetaUpdatesParams {
 export function extractMetaUpdates(
   params: ExtractMetaUpdatesParams,
 ): IssueOrPrMetaUpdatedEvent[] {
-  const normalizedTarget = params.targetUser.toLowerCase();
+  const normalizedTarget = params.targetUser?.toLowerCase();
   const events: IssueOrPrMetaUpdatedEvent[] = [];
 
   const labelEvents: SetMetaTimelineEvent[] = [];
@@ -290,12 +327,12 @@ export function extractMetaUpdates(
     createdAt: string | undefined,
     actorLogin: string | null,
   ): boolean => {
-    if (!createdAt || !actorLogin) {
+    if (!createdAt) {
       return false;
     }
     const ts = Date.parse(createdAt);
     return (
-      actorLogin.toLowerCase() === normalizedTarget &&
+      matchesActor(actorLogin, normalizedTarget) &&
       ts >= params.startMs &&
       ts <= params.endMs
     );
@@ -308,6 +345,8 @@ export function extractMetaUpdates(
       return;
     }
 
+    const actorField = actorLogin ? { actor: actorLogin } : {};
+
     switch (node.__typename) {
       // Category A: native before/after fields
       case "RenamedTitleEvent": {
@@ -317,6 +356,7 @@ export function extractMetaUpdates(
         const currentTitle = node.currentTitle ?? "";
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "title",
           delta: { op: "replace", value: currentTitle },
@@ -333,6 +373,7 @@ export function extractMetaUpdates(
         const currentRef = node.currentRefName ?? "";
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "baseRef",
           delta: { op: "replace", value: currentRef },
@@ -358,6 +399,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "projectStatus",
           ...(delta ? { delta } : {}),
@@ -373,10 +415,11 @@ export function extractMetaUpdates(
           return;
         }
         const ts = Date.parse(createdAt);
-        const actorLower = actorLogin!.toLowerCase();
+        const actorLower = actorLogin?.toLowerCase();
         // Avoid duplicating a ClosedEvent emitted alongside a PR MergedEvent
         const pairedWithMerge =
           params.kind === "pr_meta_updated" &&
+          actorLower !== undefined &&
           mergedMarkers.some(
             (m) =>
               m.actor === actorLower &&
@@ -387,6 +430,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "state",
           delta: { op: "replace", value: "CLOSED" },
@@ -402,6 +446,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "state",
           delta: { op: "replace", value: "OPEN" },
@@ -417,6 +462,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "state",
           delta: { op: "replace", value: "MERGED" },
@@ -432,6 +478,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "isDraft",
           before: false,
@@ -446,6 +493,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "isDraft",
           before: true,
@@ -460,6 +508,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "locked",
           before: false,
@@ -474,6 +523,7 @@ export function extractMetaUpdates(
         }
         events.push({
           ...base,
+          ...actorField,
           occurredAt: createdAt,
           field: "locked",
           before: true,
@@ -568,15 +618,19 @@ export function extractMetaUpdates(
     }
   });
 
-  for (const change of replaySetMetaChanges({
+  const targetUserProp =
+    params.targetUser !== undefined ? { targetUser: params.targetUser } : {};
+
+  for (const change of replaySetMetaChangesInternal({
     currentItems: params.currentLabels,
     eventsSinceStart: labelEvents,
-    targetUser: params.targetUser,
+    ...targetUserProp,
     startMs: params.startMs,
     endMs: params.endMs,
   })) {
     events.push({
       ...base,
+      ...(change.actor ? { actor: change.actor } : {}),
       occurredAt: change.occurredAt,
       field: "labels",
       delta: change.delta,
@@ -585,15 +639,16 @@ export function extractMetaUpdates(
     });
   }
 
-  for (const change of replaySetMetaChanges({
+  for (const change of replaySetMetaChangesInternal({
     currentItems: params.currentAssignees,
     eventsSinceStart: assigneeEvents,
-    targetUser: params.targetUser,
+    ...targetUserProp,
     startMs: params.startMs,
     endMs: params.endMs,
   })) {
     events.push({
       ...base,
+      ...(change.actor ? { actor: change.actor } : {}),
       occurredAt: change.occurredAt,
       field: "assignees",
       delta: change.delta,
@@ -603,15 +658,16 @@ export function extractMetaUpdates(
   }
 
   if (params.currentReviewers !== undefined) {
-    for (const change of replaySetMetaChanges({
+    for (const change of replaySetMetaChangesInternal({
       currentItems: params.currentReviewers,
       eventsSinceStart: reviewerEvents,
-      targetUser: params.targetUser,
+      ...targetUserProp,
       startMs: params.startMs,
       endMs: params.endMs,
     })) {
       events.push({
         ...base,
+        ...(change.actor ? { actor: change.actor } : {}),
         occurredAt: change.occurredAt,
         field: "reviewers",
         delta: change.delta,
@@ -624,12 +680,13 @@ export function extractMetaUpdates(
   for (const change of replayMilestoneChanges({
     currentMilestone: params.currentMilestone,
     events: milestoneEvents,
-    targetUser: params.targetUser,
+    ...targetUserProp,
     startMs: params.startMs,
     endMs: params.endMs,
   })) {
     events.push({
       ...base,
+      ...(change.actor ? { actor: change.actor } : {}),
       occurredAt: change.occurredAt,
       field: "milestone",
       delta: change.delta,

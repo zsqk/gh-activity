@@ -4,6 +4,7 @@ import type { RawEditNode } from "../schemas.ts";
 
 export interface ResolvedBodyDiff {
   occurredAt: string;
+  actor?: string;
   diff: string;
 }
 
@@ -13,7 +14,8 @@ export interface ResolveBodyAndDiffsParams {
   createdAt: string;
   includesCreatedEdit: boolean;
   rawEdits: readonly RawEditNode[];
-  targetUser: string;
+  /** Optional target actor login (case-insensitive). Omit to include all actors. */
+  targetUser?: string;
   startMs: number;
   endMs: number;
 }
@@ -32,12 +34,12 @@ function resolveSnapshotText(edit: RawEditNode, fallback: string): string {
 
 /**
  * Restores the original creation body (initialBody) and computes standard
- * Unified Diff patches for edits made by targetUser within [startMs, endMs].
+ * Unified Diff patches for edits within [startMs, endMs] (optionally filtered by targetUser).
  */
 export function resolveBodyAndDiffs(
   params: ResolveBodyAndDiffsParams,
 ): ResolveBodyAndDiffsResult {
-  const normalizedTarget = params.targetUser.toLowerCase();
+  const normalizedTarget = params.targetUser?.toLowerCase();
 
   // Preserve relative order on equal timestamps for deterministic snapshot chaining
   const edits = params.rawEdits
@@ -62,10 +64,11 @@ export function resolveBodyAndDiffs(
       continue;
     }
 
-    const editorLogin = curr.editor?.login.toLowerCase();
+    const editorLogin = curr.editor?.login;
     const ts = Date.parse(curr.editedAt);
     if (
-      editorLogin !== normalizedTarget ||
+      (normalizedTarget !== undefined &&
+        editorLogin?.toLowerCase() !== normalizedTarget) ||
       ts < params.startMs ||
       ts > params.endMs
     ) {
@@ -88,6 +91,7 @@ export function resolveBodyAndDiffs(
 
     diffs.push({
       occurredAt: curr.editedAt,
+      ...(editorLogin ? { actor: editorLogin } : {}),
       diff: patch,
     });
   }

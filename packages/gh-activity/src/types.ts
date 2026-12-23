@@ -132,6 +132,7 @@ export interface BranchPushCommit {
 export type IssueOrPrCreatedEvent = {
   kind: "issue_created" | "pr_created";
   occurredAt: string;
+  actor?: string;
   repo: string;
   number: number;
   title: string;
@@ -142,6 +143,7 @@ export type IssueOrPrCreatedEvent = {
 export type IssueOrPrBodyEditedEvent = {
   kind: "issue_body_edited" | "pr_body_edited";
   occurredAt: string;
+  actor?: string;
   repo: string;
   number: number;
   title: string;
@@ -152,6 +154,7 @@ export type IssueOrPrBodyEditedEvent = {
 export type IssueOrPrMetaUpdatedEvent = {
   kind: "issue_meta_updated" | "pr_meta_updated";
   occurredAt: string;
+  actor?: string;
   repo: string;
   number: number;
   title: string;
@@ -166,6 +169,7 @@ export type CommentCreatedEvent = {
   kind: "issue_comment_created" | "pr_comment_created";
   commentType: CommentType;
   occurredAt: string;
+  actor?: string;
   repo: string;
   targetNumber: number;
   url: string;
@@ -178,6 +182,7 @@ export type CommentEditedEvent = {
   kind: "comment_edited";
   commentType: CommentType;
   occurredAt: string;
+  actor?: string;
   repo: string;
   targetNumber: number;
   url: string;
