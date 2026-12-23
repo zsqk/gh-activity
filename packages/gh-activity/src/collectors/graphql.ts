@@ -19,7 +19,9 @@ import {
   restIssueCommentsResponseSchema,
   restPullReviewCommentsResponseSchema,
   scanRepoWorkGraphQLResponseSchema,
+  singleRepoMetaGraphQLResponseSchema,
   timelinePageGraphQLResponseSchema,
+  userReposGraphQLResponseSchema,
   type GraphQLIssueNode,
   type GraphQLPullRequestNode,
   type OrgReposGraphQLResponse,
@@ -28,6 +30,8 @@ import {
   type RestIssueComment,
   type RestPullReviewComment,
   type ScanRepoWorkGraphQLResponse,
+  type SingleRepoMetaGraphQLResponse,
+  type UserReposGraphQLResponse,
 } from "../schemas.ts";
 import type { ActivityWarning } from "../types.ts";
 
@@ -78,6 +82,38 @@ query ListOrgRepos($org: String!, $cursor: String) {
         defaultBranchRef { name }
       }
     }
+  }
+}
+`;
+
+const LIST_USER_REPOS_QUERY = `
+query ListUserRepos($login: String!, $cursor: String) {
+  user(login: $login) {
+    repositories(
+      first: ${REPO_PAGE_SIZE}
+      after: $cursor
+      ownerAffiliations: [OWNER]
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name
+        updatedAt
+        pushedAt
+        defaultBranchRef { name }
+      }
+    }
+  }
+}
+`;
+
+const GET_REPOSITORY_META_QUERY = `
+query GetRepositoryMeta($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    name
+    updatedAt
+    pushedAt
+    defaultBranchRef { name }
   }
 }
 `;
@@ -420,12 +456,75 @@ query FetchMoreNodeEdits($id: ID!, $cursor: String!) {
 }
 `;
 
+export async function fetchSingleRepository(
+  client: GitHubHttpClient,
+  params: {
+    owner: string;
+    name: string;
+    startMs: number;
+  },
+): Promise<ListActiveReposResult> {
+  const result: GraphQLResult<SingleRepoMetaGraphQLResponse> =
+    await client.graphql({
+      query: GET_REPOSITORY_META_QUERY,
+      variables: { owner: params.owner, name: params.name },
+      schema: singleRepoMetaGraphQLResponseSchema,
+      allowPartialErrors: true,
+    });
+
+  const fatalErrors = result.errors.filter(
+    (error) => error.type !== "NOT_FOUND",
+  );
+  if (fatalErrors.length > 0) {
+    const summary = fatalErrors
+      .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+      .join("; ");
+    throw new GitHubApiError({
+      message: `GitHub GraphQL returned errors: ${summary}`,
+      status: 200,
+      url: client.graphqlUrl,
+      graphqlErrors: fatalErrors,
+    });
+  }
+
+  const node = result.data.repository;
+  if (!node) {
+    throw new GitHubApiError({
+      message: `GitHub repository "${params.owner}/${params.name}" not found or inaccessible`,
+      status: 404,
+      url: client.graphqlUrl,
+    });
+  }
+
+  const updatedMs = Date.parse(node.updatedAt);
+  const pushedMs = node.pushedAt ? Date.parse(node.pushedAt) : Number.NaN;
+  const isActive =
+    (!Number.isNaN(updatedMs) && updatedMs >= params.startMs) ||
+    (!Number.isNaN(pushedMs) && pushedMs >= params.startMs);
+
+  return {
+    scannedRepos: 1,
+    activeRepos: isActive
+      ? [
+          {
+            name: node.name,
+            fullName: `${params.owner}/${node.name}`,
+            updatedAt: node.updatedAt,
+            pushedAt: node.pushedAt,
+            defaultBranch: node.defaultBranchRef?.name ?? null,
+          },
+        ]
+      : [],
+  };
+}
+
 export async function listActiveOrgRepositories(
   client: GitHubHttpClient,
   params: {
     org: string;
     startMs: number;
     repoFilter?: readonly string[];
+    allowUserFallback?: boolean;
   },
 ): Promise<ListActiveReposResult> {
   const filterSet = params.repoFilter
@@ -435,28 +534,95 @@ export async function listActiveOrgRepositories(
 
   let cursor: string | null = null;
   let scannedRepos = 0;
+  let useUserQuery = false;
   const activeRepos: ActiveRepo[] = [];
 
   while (true) {
     const currentCursor: string | null = cursor;
-    const result: GraphQLResult<OrgReposGraphQLResponse> = await client.graphql(
-      {
-        query: LIST_ORG_REPOS_QUERY,
-        variables: { org: params.org, cursor: currentCursor },
-        schema: orgReposGraphQLResponseSchema,
-      },
-    );
+    let nodes: Array<{
+      name: string;
+      updatedAt: string;
+      pushedAt: string | null;
+      defaultBranchRef: { name: string } | null;
+    } | null>;
+    let pageInfo: { hasNextPage: boolean; endCursor: string | null };
 
-    const orgData = result.data.organization;
-    if (!orgData) {
-      throw new GitHubApiError({
-        message: `GitHub organization "${params.org}" not found or inaccessible`,
-        status: 404,
-        url: client.graphqlUrl,
-      });
+    if (!useUserQuery) {
+      const result: GraphQLResult<OrgReposGraphQLResponse> =
+        await client.graphql({
+          query: LIST_ORG_REPOS_QUERY,
+          variables: { org: params.org, cursor: currentCursor },
+          schema: orgReposGraphQLResponseSchema,
+          allowPartialErrors: params.allowUserFallback === true,
+        });
+
+      const fatalErrors = result.errors.filter(
+        (error) => error.type !== "NOT_FOUND",
+      );
+      if (fatalErrors.length > 0) {
+        const summary = fatalErrors
+          .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+          .join("; ");
+        throw new GitHubApiError({
+          message: `GitHub GraphQL returned errors: ${summary}`,
+          status: 200,
+          url: client.graphqlUrl,
+          graphqlErrors: fatalErrors,
+        });
+      }
+
+      const orgData = result.data.organization;
+      if (!orgData) {
+        if (params.allowUserFallback && currentCursor === null) {
+          useUserQuery = true;
+          continue;
+        }
+        throw new GitHubApiError({
+          message: `GitHub organization "${params.org}" not found or inaccessible`,
+          status: 404,
+          url: client.graphqlUrl,
+        });
+      }
+
+      nodes = orgData.repositories.nodes;
+      pageInfo = orgData.repositories.pageInfo;
+    } else {
+      const userResult: GraphQLResult<UserReposGraphQLResponse> =
+        await client.graphql({
+          query: LIST_USER_REPOS_QUERY,
+          variables: { login: params.org, cursor: currentCursor },
+          schema: userReposGraphQLResponseSchema,
+          allowPartialErrors: true,
+        });
+
+      const fatalErrors = userResult.errors.filter(
+        (error) => error.type !== "NOT_FOUND",
+      );
+      if (fatalErrors.length > 0) {
+        const summary = fatalErrors
+          .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+          .join("; ");
+        throw new GitHubApiError({
+          message: `GitHub GraphQL returned errors: ${summary}`,
+          status: 200,
+          url: client.graphqlUrl,
+          graphqlErrors: fatalErrors,
+        });
+      }
+
+      const userData = userResult.data.user;
+      if (!userData) {
+        throw new GitHubApiError({
+          message: `GitHub organization or user "${params.org}" not found or inaccessible`,
+          status: 404,
+          url: client.graphqlUrl,
+        });
+      }
+
+      nodes = userData.repositories.nodes;
+      pageInfo = userData.repositories.pageInfo;
     }
 
-    const { nodes, pageInfo } = orgData.repositories;
     let reachedOlderUpdatedAt = false;
 
     for (const node of nodes) {

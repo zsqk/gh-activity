@@ -169,28 +169,40 @@ const actorSchema = z
   })
   .nullable();
 
+const repoMetaNodeSchema = z.object({
+  name: z.string(),
+  updatedAt: z.string(),
+  pushedAt: z.string().nullable(),
+  defaultBranchRef: z
+    .object({
+      name: z.string(),
+    })
+    .nullable(),
+});
+
+const repoConnectionSchema = z.object({
+  pageInfo: pageInfoSchema,
+  nodes: z.array(repoMetaNodeSchema.nullable()),
+});
+
 export const orgReposGraphQLResponseSchema = z.object({
   organization: z
     .object({
-      repositories: z.object({
-        pageInfo: pageInfoSchema,
-        nodes: z.array(
-          z
-            .object({
-              name: z.string(),
-              updatedAt: z.string(),
-              pushedAt: z.string().nullable(),
-              defaultBranchRef: z
-                .object({
-                  name: z.string(),
-                })
-                .nullable(),
-            })
-            .nullable(),
-        ),
-      }),
+      repositories: repoConnectionSchema,
     })
     .nullable(),
+});
+
+export const userReposGraphQLResponseSchema = z.object({
+  user: z
+    .object({
+      repositories: repoConnectionSchema,
+    })
+    .nullable(),
+});
+
+export const singleRepoMetaGraphQLResponseSchema = z.object({
+  repository: repoMetaNodeSchema.nullable(),
 });
 
 const reviewerSchema = z
@@ -412,6 +424,12 @@ export const fetchSingleNodeEditsGraphQLResponseSchema = z.object({
 
 export type OrgReposGraphQLResponse = z.infer<
   typeof orgReposGraphQLResponseSchema
+>;
+export type UserReposGraphQLResponse = z.infer<
+  typeof userReposGraphQLResponseSchema
+>;
+export type SingleRepoMetaGraphQLResponse = z.infer<
+  typeof singleRepoMetaGraphQLResponseSchema
 >;
 export type ScanRepoWorkGraphQLResponse = z.infer<
   typeof scanRepoWorkGraphQLResponseSchema
