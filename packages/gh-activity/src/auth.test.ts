@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { describe, it } from "node:test";
 import { createGitHubAppJwt, createTokenProvider } from "./auth.ts";
-import { GitHubAuthError } from "./errors.ts";
+import { GitHubAuthError, ValidationError } from "./errors.ts";
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> {
   const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
@@ -130,6 +130,76 @@ describe("auth", () => {
     await assert.rejects(
       () => createGitHubAppJwt({ appId: 1, privateKey: "not-a-pem" }),
       GitHubAuthError,
+    );
+  });
+
+  it("validates fine-grained-pat prefix, rejects Classic PATs, and supports owner-to-PAT maps", async () => {
+    const classicPatProvider = createTokenProvider({
+      auth: { type: "fine-grained-pat", token: "ghp_classicToken123" },
+    });
+    await assert.rejects(
+      () => classicPatProvider.getToken("zsqk"),
+      (err: unknown) =>
+        err instanceof GitHubAuthError && /Classic PAT/.test(err.message),
+    );
+
+    const boundProvider = createTokenProvider({
+      auth: {
+        type: "fine-grained-pat",
+        token: "github_pat_single_owner",
+        owner: "zsqk",
+      },
+    });
+    assert.equal(
+      await boundProvider.getToken("ZSQK"),
+      "github_pat_single_owner",
+    );
+    assert.equal(await boundProvider.getToken(), "github_pat_single_owner");
+    await assert.rejects(
+      () => boundProvider.getToken("other-org"),
+      GitHubAuthError,
+    );
+
+    const mapProvider = createTokenProvider({
+      auth: {
+        type: "fine-grained-pat",
+        token: {
+          zsqk: "github_pat_org_a",
+          acme: "github_pat_org_b",
+        },
+      },
+    });
+    assert.equal(await mapProvider.getToken("Acme"), "github_pat_org_b");
+    await assert.rejects(() => mapProvider.getToken(), GitHubAuthError);
+  });
+
+  it("resolves github-actions token and repository scope from environment", async () => {
+    const actionsProvider = createTokenProvider({
+      auth: {
+        type: "github-actions",
+        env: {
+          GITHUB_TOKEN: "ghs_actions_token_1",
+          GITHUB_REPOSITORY: "zsqk/gh-activity",
+        },
+      },
+    });
+
+    assert.equal(await actionsProvider.getToken("zsqk"), "ghs_actions_token_1");
+    assert.equal(await actionsProvider.getToken(), "ghs_actions_token_1");
+    await assert.rejects(
+      () => actionsProvider.getToken("other-org"),
+      GitHubAuthError,
+    );
+
+    assert.throws(
+      () =>
+        createTokenProvider({
+          auth: {
+            type: "github-actions",
+            repository: "malformed-repo-slug",
+          },
+        }),
+      ValidationError,
     );
   });
 });

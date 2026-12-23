@@ -10,6 +10,25 @@ export const githubAppAuthConfigSchema = z.object({
   installationId: z.number().int().positive().optional(),
 });
 
+export const githubFineGrainedPatAuthConfigSchema = z.object({
+  type: z.literal("fine-grained-pat"),
+  token: z.union([
+    nonEmptyString,
+    z.record(z.string(), nonEmptyString),
+    z.custom<(org?: string) => string | Promise<string>>(
+      (v) => typeof v === "function",
+    ),
+  ]),
+  owner: nonEmptyString.optional(),
+});
+
+export const githubActionsAuthConfigSchema = z.object({
+  type: z.literal("github-actions"),
+  token: nonEmptyString.optional(),
+  repository: nonEmptyString.optional(),
+  env: z.record(z.string(), z.string().optional()).optional(),
+});
+
 export const githubTokenAuthConfigSchema = z.object({
   type: z.literal("token"),
   token: z.union([
@@ -23,6 +42,8 @@ export const githubTokenAuthConfigSchema = z.object({
 export const clientConfigSchema = z.object({
   auth: z.discriminatedUnion("type", [
     githubAppAuthConfigSchema,
+    githubFineGrainedPatAuthConfigSchema,
+    githubActionsAuthConfigSchema,
     githubTokenAuthConfigSchema,
   ]),
   apiBaseUrl: z.string().url().optional(),

@@ -7,6 +7,42 @@ export type GitHubAppAuthConfig = {
   installationId?: number;
 };
 
+export type GitHubFineGrainedPatAuthConfig = {
+  type: "fine-grained-pat";
+  /**
+   * Fine-grained Personal Access Token (`github_pat_...`), an owner-to-PAT map
+   * (since each Fine-grained PAT is scoped to a single GitHub resource owner),
+   * or an async resolver per owner/org.
+   */
+  token:
+    | string
+    | Readonly<Record<string, string>>
+    | ((org?: string) => string | Promise<string>);
+  /**
+   * Optional resource owner (organization or personal user login) bound to this PAT.
+   * Allows omitting `org` in queries and guards against cross-owner misuse.
+   */
+  owner?: string;
+};
+
+export type GitHubActionsAuthConfig = {
+  type: "github-actions";
+  /**
+   * GitHub Actions `GITHUB_TOKEN` value.
+   * Defaults to `process.env.GITHUB_TOKEN` when omitted.
+   */
+  token?: string;
+  /**
+   * Target workflow repository in `"owner/repo"` format (e.g. `"zsqk/gh-activity"`).
+   * Defaults to `process.env.GITHUB_REPOSITORY` when omitted.
+   */
+  repository?: string;
+  /**
+   * Optional environment variable dictionary override (defaults to `process.env` when available).
+   */
+  env?: Readonly<Record<string, string | undefined>>;
+};
+
 export type GitHubTokenAuthConfig = {
   type: "token";
   /** Static installation/personal token or async token resolver per org. */
@@ -14,13 +50,16 @@ export type GitHubTokenAuthConfig = {
 };
 
 export type GitHubActivityAuthConfig =
-  GitHubAppAuthConfig | GitHubTokenAuthConfig;
+  | GitHubAppAuthConfig
+  | GitHubFineGrainedPatAuthConfig
+  | GitHubActionsAuthConfig
+  | GitHubTokenAuthConfig;
 
 export interface GitHubActivityClientConfig {
   auth: GitHubActivityAuthConfig;
-  /** REST API base URL (defaults to https://api.github.com). */
+  /** REST API base URL (defaults to GITHUB_API_URL in github-actions mode, otherwise https://api.github.com). */
   apiBaseUrl?: string;
-  /** GraphQL endpoint URL (defaults to https://api.github.com/graphql). */
+  /** GraphQL endpoint URL (defaults to GITHUB_GRAPHQL_URL in github-actions mode, otherwise https://api.github.com/graphql). */
   graphqlUrl?: string;
   /** Custom User-Agent header value. */
   userAgent?: string;
@@ -28,7 +67,8 @@ export interface GitHubActivityClientConfig {
   concurrency?: number;
   /**
    * Include Projects V2 status change events (ProjectV2ItemStatusChangedEvent).
-   * Requires the optional Projects (Read-only) GitHub App permission.
+   * Supported with `github-app` and `fine-grained-pat` (requires Projects Read-only permission).
+   * Not supported with `github-actions` `GITHUB_TOKEN`.
    */
   includeProjects?: boolean;
   /** Custom fetch implementation for testing or runtime integration. */

@@ -5,6 +5,10 @@ export {
 export {
   createGitHubAppJwt,
   createTokenProvider,
+  parseRepositorySlug,
+  resolveGitHubActionsContext,
+  type ParsedRepositorySlug,
+  type ResolvedGitHubActionsContext,
   type TokenProvider,
 } from "./auth.ts";
 export {
@@ -48,10 +52,12 @@ export type {
   DailyActivityResult,
   DayWindow,
   GetUserDailyActivityOptions,
+  GitHubActionsAuthConfig,
   GitHubActivityAuthConfig,
   GitHubActivityClient,
   GitHubActivityClientConfig,
   GitHubAppAuthConfig,
+  GitHubFineGrainedPatAuthConfig,
   GitHubTokenAuthConfig,
   IssueOrPrBodyEditedEvent,
   IssueOrPrCreatedEvent,
