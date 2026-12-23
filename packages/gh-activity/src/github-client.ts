@@ -68,6 +68,14 @@ export function parseNextLinkUrl(linkHeader: string | null): string | null {
   return null;
 }
 
+function formatGraphQLErrorSummary(
+  errors: readonly GraphQLErrorItem[],
+): string {
+  return errors
+    .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+    .join("; ");
+}
+
 function extractGraphQLErrors(raw: unknown): GraphQLErrorItem[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -159,9 +167,7 @@ export class GitHubHttpClient {
     const errors = extractGraphQLErrors(payload.errors);
 
     if (errors.length > 0 && !params.allowPartialErrors) {
-      const summary = errors
-        .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
-        .join("; ");
+      const summary = formatGraphQLErrorSummary(errors);
       throw new GitHubApiError({
         message: `GitHub GraphQL returned errors: ${summary}`,
         status: response.status,
@@ -174,7 +180,7 @@ export class GitHubHttpClient {
     if (payload.data === undefined || payload.data === null) {
       const summary =
         errors.length > 0
-          ? errors.map((e) => e.message).join("; ")
+          ? formatGraphQLErrorSummary(errors)
           : "GraphQL response missing data field";
       throw new GitHubApiError({
         message: `GitHub GraphQL returned no data: ${summary}`,

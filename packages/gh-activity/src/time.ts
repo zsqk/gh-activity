@@ -1,6 +1,6 @@
 import { DEFAULT_TIME_ZONE } from "./constants.ts";
 import { ValidationError } from "./errors.ts";
-import type { DayWindow } from "./types.ts";
+import type { DayWindow, TimeWindow } from "./types.ts";
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -122,6 +122,41 @@ export function resolveDayWindow(
   return {
     date,
     timeZone,
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+    startMs,
+    endMs,
+  };
+}
+
+function parseTimestamp(value: string | Date, fieldName: string): number {
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  if (Number.isNaN(ms)) {
+    throw new ValidationError(
+      `Invalid ${fieldName} timestamp "${String(value)}": expected ISO 8601 string or valid Date`,
+    );
+  }
+  return ms;
+}
+
+export function resolveTimeWindow(params: {
+  since: string | Date;
+  until?: string | Date;
+  nowMs?: number;
+}): TimeWindow {
+  const startMs = parseTimestamp(params.since, "since");
+  const endMs =
+    params.until !== undefined
+      ? parseTimestamp(params.until, "until")
+      : (params.nowMs ?? Date.now());
+
+  if (startMs > endMs) {
+    throw new ValidationError(
+      `Invalid time window: since (${new Date(startMs).toISOString()}) must be <= until (${new Date(endMs).toISOString()})`,
+    );
+  }
+
+  return {
     startIso: new Date(startMs).toISOString(),
     endIso: new Date(endMs).toISOString(),
     startMs,

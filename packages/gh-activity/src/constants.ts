@@ -14,6 +14,7 @@ export const REVIEWS_TAIL_SIZE = 50;
 export const REVIEW_THREADS_TAIL_SIZE = 30;
 export const REVIEW_THREAD_COMMENTS_TAIL_SIZE = 30;
 export const TIMELINE_PAGE_SIZE = 100;
+export const NODE_BATCH_SIZE = 20;
 export const EDIT_BATCH_SIZE = 50;
 export const USER_CONTENT_EDITS_PAGE_SIZE = 100;
 export const REST_PAGE_SIZE = 100;

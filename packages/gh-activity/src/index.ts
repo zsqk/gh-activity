@@ -1,10 +1,16 @@
 export {
   createGitHubActivityClient,
+  getIssueOrPrActivity,
+  getNodesActivity,
   getUserDailyActivity,
 } from "./aggregator.ts";
 export {
   createGitHubAppJwt,
   createTokenProvider,
+  parseRepositorySlug,
+  resolveGitHubActionsContext,
+  type ParsedRepositorySlug,
+  type ResolvedGitHubActionsContext,
   type TokenProvider,
 } from "./auth.ts";
 export {
@@ -20,7 +26,7 @@ export {
   type GraphQLErrorItem,
   type RateLimitInfo,
 } from "./errors.ts";
-export { resolveDayWindow } from "./time.ts";
+export { resolveDayWindow, resolveTimeWindow } from "./time.ts";
 export {
   extractMetaUpdates,
   replaySetMetaChanges,
@@ -47,16 +53,28 @@ export type {
   DailyActivityQuery,
   DailyActivityResult,
   DayWindow,
+  GetIssueOrPrActivityOptions,
+  GetNodesActivityOptions,
   GetUserDailyActivityOptions,
+  GitHubActionsAuthConfig,
   GitHubActivityAuthConfig,
   GitHubActivityClient,
   GitHubActivityClientConfig,
   GitHubAppAuthConfig,
+  GitHubFineGrainedPatAuthConfig,
   GitHubTokenAuthConfig,
+  IssueOrPrActivityBaseQuery,
+  IssueOrPrActivityEvent,
+  IssueOrPrActivityQuery,
+  IssueOrPrActivityResult,
   IssueOrPrBodyEditedEvent,
   IssueOrPrCreatedEvent,
   IssueOrPrMetaUpdatedEvent,
+  IssueOrPrTarget,
   MetaDelta,
   MetaField,
   MetaValue,
+  NodesActivityQuery,
+  NodesActivityResult,
+  TimeWindow,
 } from "./types.ts";

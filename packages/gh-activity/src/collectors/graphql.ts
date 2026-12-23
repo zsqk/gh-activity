@@ -2,6 +2,7 @@ import {
   COMMENTS_TAIL_SIZE,
   EDIT_BATCH_SIZE,
   ISSUE_PR_PAGE_SIZE,
+  NODE_BATCH_SIZE,
   REPO_PAGE_SIZE,
   REST_PAGE_SIZE,
   REVIEWS_TAIL_SIZE,
@@ -14,12 +15,16 @@ import { GitHubApiError } from "../errors.ts";
 import type { GitHubHttpClient, GraphQLResult } from "../github-client.ts";
 import {
   fetchContentEditsGraphQLResponseSchema,
+  fetchIssueAndPrNodesGraphQLResponseSchema,
+  fetchRepoIssueOrPrByNumberGraphQLResponseSchema,
   fetchSingleNodeEditsGraphQLResponseSchema,
   orgReposGraphQLResponseSchema,
   restIssueCommentsResponseSchema,
   restPullReviewCommentsResponseSchema,
   scanRepoWorkGraphQLResponseSchema,
+  singleRepoMetaGraphQLResponseSchema,
   timelinePageGraphQLResponseSchema,
+  userReposGraphQLResponseSchema,
   type GraphQLIssueNode,
   type GraphQLPullRequestNode,
   type OrgReposGraphQLResponse,
@@ -28,6 +33,8 @@ import {
   type RestIssueComment,
   type RestPullReviewComment,
   type ScanRepoWorkGraphQLResponse,
+  type SingleRepoMetaGraphQLResponse,
+  type UserReposGraphQLResponse,
 } from "../schemas.ts";
 import type { ActivityWarning } from "../types.ts";
 
@@ -50,6 +57,28 @@ export interface RepoWorkScanResult {
   pullRequests: GraphQLPullRequestNode[];
   fallbackIssueComments: RestIssueComment[];
   fallbackReviewComments: RestPullReviewComment[];
+}
+
+export type FetchedIssueOrPrNode =
+  | {
+      kind: "issue";
+      repoFullName: string;
+      issue: GraphQLIssueNode;
+      fallbackIssueComments: RestIssueComment[];
+      fallbackReviewComments: [];
+    }
+  | {
+      kind: "pull_request";
+      repoFullName: string;
+      pullRequest: GraphQLPullRequestNode;
+      fallbackIssueComments: RestIssueComment[];
+      fallbackReviewComments: RestPullReviewComment[];
+    };
+
+export interface FetchIssueAndPrNodesResult {
+  nodes: FetchedIssueOrPrNode[];
+  missingIds: string[];
+  warnings: ActivityWarning[];
 }
 
 export interface NodeEditHistory {
@@ -78,6 +107,38 @@ query ListOrgRepos($org: String!, $cursor: String) {
         defaultBranchRef { name }
       }
     }
+  }
+}
+`;
+
+const LIST_USER_REPOS_QUERY = `
+query ListUserRepos($login: String!, $cursor: String) {
+  user(login: $login) {
+    repositories(
+      first: ${REPO_PAGE_SIZE}
+      after: $cursor
+      ownerAffiliations: [OWNER]
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name
+        updatedAt
+        pushedAt
+        defaultBranchRef { name }
+      }
+    }
+  }
+}
+`;
+
+const GET_REPOSITORY_META_QUERY = `
+query GetRepositoryMeta($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    name
+    updatedAt
+    pushedAt
+    defaultBranchRef { name }
   }
 }
 `;
@@ -155,9 +216,128 @@ function buildTimelineFragments(
   `;
 }
 
-function buildScanRepoWorkQuery(includeProjects: boolean): string {
+function buildIssueFields(includeProjects: boolean): string {
   const issueTimeline = buildTimelineFragments(includeProjects, false);
+  return `
+    id
+    number
+    title
+    url
+    body
+    createdAt
+    updatedAt
+    lastEditedAt
+    includesCreatedEdit
+    author { login }
+    labels(first: 50) { nodes { name } }
+    assignees(first: 20) { nodes { login } }
+    milestone { title }
+    comments(last: ${COMMENTS_TAIL_SIZE}) {
+      totalCount
+      nodes {
+        id
+        url
+        body
+        createdAt
+        lastEditedAt
+        includesCreatedEdit
+        author { login }
+      }
+    }
+    timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ${issueTimeline}
+      }
+    }
+  `;
+}
+
+function buildPullRequestFields(includeProjects: boolean): string {
   const prTimeline = buildTimelineFragments(includeProjects, true);
+  return `
+    id
+    number
+    title
+    url
+    body
+    headRefName
+    baseRefName
+    isDraft
+    createdAt
+    updatedAt
+    closedAt
+    mergedAt
+    lastEditedAt
+    includesCreatedEdit
+    author { login }
+    labels(first: 50) { nodes { name } }
+    assignees(first: 20) { nodes { login } }
+    milestone { title }
+    reviewRequests(first: 20) {
+      nodes {
+        requestedReviewer {
+          ... on User { login }
+          ... on Team { slug }
+          ... on Bot { login }
+          ... on Mannequin { login }
+        }
+      }
+    }
+    comments(last: ${COMMENTS_TAIL_SIZE}) {
+      totalCount
+      nodes {
+        id
+        url
+        body
+        createdAt
+        lastEditedAt
+        includesCreatedEdit
+        author { login }
+      }
+    }
+    reviews(last: ${REVIEWS_TAIL_SIZE}) {
+      nodes {
+        id
+        url
+        state
+        body
+        submittedAt
+        lastEditedAt
+        includesCreatedEdit
+        author { login }
+      }
+    }
+    reviewThreads(last: ${REVIEW_THREADS_TAIL_SIZE}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        comments(last: ${REVIEW_THREAD_COMMENTS_TAIL_SIZE}) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id
+            url
+            path
+            body
+            createdAt
+            lastEditedAt
+            includesCreatedEdit
+            author { login }
+          }
+        }
+      }
+    }
+    timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ${prTimeline}
+      }
+    }
+  `;
+}
+
+function buildScanRepoWorkQuery(includeProjects: boolean): string {
+  const issueFields = buildIssueFields(includeProjects);
+  const prFields = buildPullRequestFields(includeProjects);
 
   return `
 query ScanRepoWork(
@@ -177,37 +357,7 @@ query ScanRepoWork(
     ) @include(if: $includeIssues) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id
-        number
-        title
-        url
-        body
-        createdAt
-        updatedAt
-        lastEditedAt
-        includesCreatedEdit
-        author { login }
-        labels(first: 50) { nodes { name } }
-        assignees(first: 20) { nodes { login } }
-        milestone { title }
-        comments(last: ${COMMENTS_TAIL_SIZE}) {
-          totalCount
-          nodes {
-            id
-            url
-            body
-            createdAt
-            lastEditedAt
-            includesCreatedEdit
-            author { login }
-          }
-        }
-        timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
-          pageInfo { hasNextPage endCursor }
-          nodes {
-            ${issueTimeline}
-          }
-        }
+        ${issueFields}
       }
     }
 
@@ -218,82 +368,57 @@ query ScanRepoWork(
     ) @include(if: $includePrs) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id
-        number
-        title
-        url
-        body
-        headRefName
-        baseRefName
-        isDraft
-        createdAt
-        updatedAt
-        closedAt
-        mergedAt
-        lastEditedAt
-        includesCreatedEdit
-        author { login }
-        labels(first: 50) { nodes { name } }
-        assignees(first: 20) { nodes { login } }
-        milestone { title }
-        reviewRequests(first: 20) {
-          nodes {
-            requestedReviewer {
-              ... on User { login }
-              ... on Team { slug }
-              ... on Bot { login }
-              ... on Mannequin { login }
-            }
-          }
-        }
-        comments(last: ${COMMENTS_TAIL_SIZE}) {
-          totalCount
-          nodes {
-            id
-            url
-            body
-            createdAt
-            lastEditedAt
-            includesCreatedEdit
-            author { login }
-          }
-        }
-        reviews(last: ${REVIEWS_TAIL_SIZE}) {
-          nodes {
-            id
-            url
-            state
-            body
-            submittedAt
-            lastEditedAt
-            includesCreatedEdit
-            author { login }
-          }
-        }
-        reviewThreads(last: ${REVIEW_THREADS_TAIL_SIZE}) {
-          pageInfo { hasNextPage endCursor }
-          nodes {
-            comments(last: ${REVIEW_THREAD_COMMENTS_TAIL_SIZE}) {
-              pageInfo { hasNextPage endCursor }
-              nodes {
-                id
-                url
-                path
-                body
-                createdAt
-                lastEditedAt
-                includesCreatedEdit
-                author { login }
-              }
-            }
-          }
-        }
-        timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
-          pageInfo { hasNextPage endCursor }
-          nodes {
-            ${prTimeline}
-          }
-        }
+        ${prFields}
+      }
+    }
+  }
+}
+`;
+}
+
+function buildFetchIssueAndPrNodesQuery(includeProjects: boolean): string {
+  const issueFields = buildIssueFields(includeProjects);
+  const prFields = buildPullRequestFields(includeProjects);
+
+  return `
+query FetchIssueAndPrNodes($nodeIds: [ID!]!, $startIso: DateTime!) {
+  nodes(ids: $nodeIds) {
+    __typename
+    ... on Issue {
+      repository { nameWithOwner }
+      ${issueFields}
+    }
+    ... on PullRequest {
+      repository { nameWithOwner }
+      ${prFields}
+    }
+  }
+}
+`;
+}
+
+function buildFetchRepoIssueOrPrByNumberQuery(
+  includeProjects: boolean,
+): string {
+  const issueFields = buildIssueFields(includeProjects);
+  const prFields = buildPullRequestFields(includeProjects);
+
+  return `
+query FetchRepoIssueOrPrByNumber(
+  $owner: String!
+  $name: String!
+  $number: Int!
+  $startIso: DateTime!
+) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue {
+        ${issueFields}
+      }
+      ... on PullRequest {
+        ${prFields}
       }
     }
   }
@@ -420,12 +545,88 @@ query FetchMoreNodeEdits($id: ID!, $cursor: String!) {
 }
 `;
 
+function parseRepoOwnerAndName(
+  nameWithOwner: string,
+): { owner: string; repoName: string } | null {
+  const slashIdx = nameWithOwner.indexOf("/");
+  if (slashIdx <= 0 || slashIdx >= nameWithOwner.length - 1) {
+    return null;
+  }
+  return {
+    owner: nameWithOwner.slice(0, slashIdx),
+    repoName: nameWithOwner.slice(slashIdx + 1),
+  };
+}
+
+export async function fetchSingleRepository(
+  client: GitHubHttpClient,
+  params: {
+    owner: string;
+    name: string;
+    startMs: number;
+  },
+): Promise<ListActiveReposResult> {
+  const result: GraphQLResult<SingleRepoMetaGraphQLResponse> =
+    await client.graphql({
+      query: GET_REPOSITORY_META_QUERY,
+      variables: { owner: params.owner, name: params.name },
+      schema: singleRepoMetaGraphQLResponseSchema,
+      allowPartialErrors: true,
+    });
+
+  const fatalErrors = result.errors.filter(
+    (error) => error.type !== "NOT_FOUND",
+  );
+  if (fatalErrors.length > 0) {
+    const summary = fatalErrors
+      .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+      .join("; ");
+    throw new GitHubApiError({
+      message: `GitHub GraphQL returned errors: ${summary}`,
+      status: 200,
+      url: client.graphqlUrl,
+      graphqlErrors: fatalErrors,
+    });
+  }
+
+  const node = result.data.repository;
+  if (!node) {
+    throw new GitHubApiError({
+      message: `GitHub repository "${params.owner}/${params.name}" not found or inaccessible`,
+      status: 404,
+      url: client.graphqlUrl,
+    });
+  }
+
+  const updatedMs = Date.parse(node.updatedAt);
+  const pushedMs = node.pushedAt ? Date.parse(node.pushedAt) : Number.NaN;
+  const isActive =
+    (!Number.isNaN(updatedMs) && updatedMs >= params.startMs) ||
+    (!Number.isNaN(pushedMs) && pushedMs >= params.startMs);
+
+  return {
+    scannedRepos: 1,
+    activeRepos: isActive
+      ? [
+          {
+            name: node.name,
+            fullName: `${params.owner}/${node.name}`,
+            updatedAt: node.updatedAt,
+            pushedAt: node.pushedAt,
+            defaultBranch: node.defaultBranchRef?.name ?? null,
+          },
+        ]
+      : [],
+  };
+}
+
 export async function listActiveOrgRepositories(
   client: GitHubHttpClient,
   params: {
     org: string;
     startMs: number;
     repoFilter?: readonly string[];
+    allowUserFallback?: boolean;
   },
 ): Promise<ListActiveReposResult> {
   const filterSet = params.repoFilter
@@ -435,28 +636,95 @@ export async function listActiveOrgRepositories(
 
   let cursor: string | null = null;
   let scannedRepos = 0;
+  let useUserQuery = false;
   const activeRepos: ActiveRepo[] = [];
 
   while (true) {
     const currentCursor: string | null = cursor;
-    const result: GraphQLResult<OrgReposGraphQLResponse> = await client.graphql(
-      {
-        query: LIST_ORG_REPOS_QUERY,
-        variables: { org: params.org, cursor: currentCursor },
-        schema: orgReposGraphQLResponseSchema,
-      },
-    );
+    let nodes: Array<{
+      name: string;
+      updatedAt: string;
+      pushedAt: string | null;
+      defaultBranchRef: { name: string } | null;
+    } | null>;
+    let pageInfo: { hasNextPage: boolean; endCursor: string | null };
 
-    const orgData = result.data.organization;
-    if (!orgData) {
-      throw new GitHubApiError({
-        message: `GitHub organization "${params.org}" not found or inaccessible`,
-        status: 404,
-        url: client.graphqlUrl,
-      });
+    if (!useUserQuery) {
+      const result: GraphQLResult<OrgReposGraphQLResponse> =
+        await client.graphql({
+          query: LIST_ORG_REPOS_QUERY,
+          variables: { org: params.org, cursor: currentCursor },
+          schema: orgReposGraphQLResponseSchema,
+          allowPartialErrors: params.allowUserFallback === true,
+        });
+
+      const fatalErrors = result.errors.filter(
+        (error) => error.type !== "NOT_FOUND",
+      );
+      if (fatalErrors.length > 0) {
+        const summary = fatalErrors
+          .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+          .join("; ");
+        throw new GitHubApiError({
+          message: `GitHub GraphQL returned errors: ${summary}`,
+          status: 200,
+          url: client.graphqlUrl,
+          graphqlErrors: fatalErrors,
+        });
+      }
+
+      const orgData = result.data.organization;
+      if (!orgData) {
+        if (params.allowUserFallback && currentCursor === null) {
+          useUserQuery = true;
+          continue;
+        }
+        throw new GitHubApiError({
+          message: `GitHub organization "${params.org}" not found or inaccessible`,
+          status: 404,
+          url: client.graphqlUrl,
+        });
+      }
+
+      nodes = orgData.repositories.nodes;
+      pageInfo = orgData.repositories.pageInfo;
+    } else {
+      const userResult: GraphQLResult<UserReposGraphQLResponse> =
+        await client.graphql({
+          query: LIST_USER_REPOS_QUERY,
+          variables: { login: params.org, cursor: currentCursor },
+          schema: userReposGraphQLResponseSchema,
+          allowPartialErrors: true,
+        });
+
+      const fatalErrors = userResult.errors.filter(
+        (error) => error.type !== "NOT_FOUND",
+      );
+      if (fatalErrors.length > 0) {
+        const summary = fatalErrors
+          .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+          .join("; ");
+        throw new GitHubApiError({
+          message: `GitHub GraphQL returned errors: ${summary}`,
+          status: 200,
+          url: client.graphqlUrl,
+          graphqlErrors: fatalErrors,
+        });
+      }
+
+      const userData = userResult.data.user;
+      if (!userData) {
+        throw new GitHubApiError({
+          message: `GitHub organization or user "${params.org}" not found or inaccessible`,
+          status: 404,
+          url: client.graphqlUrl,
+        });
+      }
+
+      nodes = userData.repositories.nodes;
+      pageInfo = userData.repositories.pageInfo;
     }
 
-    const { nodes, pageInfo } = orgData.repositories;
     let reachedOlderUpdatedAt = false;
 
     for (const node of nodes) {
@@ -560,18 +828,15 @@ async function fetchRemainingTimelineNodes(
   return extraNodes;
 }
 
-async function fetchRepoIssueCommentsFallback(
+async function fetchIssueCommentsFromPath(
   client: GitHubHttpClient,
   params: {
-    org: string;
-    repoName: string;
-    startIso: string;
+    initialPath: string;
     seenNodeIds: ReadonlySet<string>;
   },
 ): Promise<RestIssueComment[]> {
   const collected: RestIssueComment[] = [];
-  let nextPathOrUrl: string | null =
-    `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/issues/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`;
+  let nextPathOrUrl: string | null = params.initialPath;
 
   while (nextPathOrUrl) {
     const currentUrl: string = nextPathOrUrl;
@@ -592,18 +857,15 @@ async function fetchRepoIssueCommentsFallback(
   return collected;
 }
 
-async function fetchRepoPullReviewCommentsFallback(
+async function fetchPullReviewCommentsFromPath(
   client: GitHubHttpClient,
   params: {
-    org: string;
-    repoName: string;
-    startIso: string;
+    initialPath: string;
     seenNodeIds: ReadonlySet<string>;
   },
 ): Promise<RestPullReviewComment[]> {
   const collected: RestPullReviewComment[] = [];
-  let nextPathOrUrl: string | null =
-    `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/pulls/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`;
+  let nextPathOrUrl: string | null = params.initialPath;
 
   while (nextPathOrUrl) {
     const currentUrl: string = nextPathOrUrl;
@@ -622,6 +884,356 @@ async function fetchRepoPullReviewCommentsFallback(
   }
 
   return collected;
+}
+
+async function fetchRepoIssueCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    repoName: string;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestIssueComment[]> {
+  return fetchIssueCommentsFromPath(client, {
+    initialPath: `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/issues/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`,
+    seenNodeIds: params.seenNodeIds,
+  });
+}
+
+async function fetchRepoPullReviewCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    repoName: string;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestPullReviewComment[]> {
+  return fetchPullReviewCommentsFromPath(client, {
+    initialPath: `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/pulls/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`,
+    seenNodeIds: params.seenNodeIds,
+  });
+}
+
+async function fetchSingleIssueCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    owner: string;
+    repoName: string;
+    number: number;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestIssueComment[]> {
+  return fetchIssueCommentsFromPath(client, {
+    initialPath: `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repoName)}/issues/${params.number}/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`,
+    seenNodeIds: params.seenNodeIds,
+  });
+}
+
+async function fetchSinglePullReviewCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    owner: string;
+    repoName: string;
+    number: number;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestPullReviewComment[]> {
+  return fetchPullReviewCommentsFromPath(client, {
+    initialPath: `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repoName)}/pulls/${params.number}/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`,
+    seenNodeIds: params.seenNodeIds,
+  });
+}
+
+async function hydrateFetchedIssueNode(
+  client: GitHubHttpClient,
+  params: {
+    repoFullName: string;
+    issue: GraphQLIssueNode;
+    startIso: string;
+    includeProjects: boolean;
+  },
+): Promise<FetchedIssueOrPrNode> {
+  const { repoFullName, issue, startIso, includeProjects } = params;
+
+  if (
+    issue.timelineItems.pageInfo.hasNextPage &&
+    issue.timelineItems.pageInfo.endCursor
+  ) {
+    const more = await fetchRemainingTimelineNodes(client, {
+      nodeId: issue.id,
+      startIso,
+      initialCursor: issue.timelineItems.pageInfo.endCursor,
+      includeProjects,
+      isPullRequest: false,
+    });
+    issue.timelineItems.nodes.push(...more);
+  }
+
+  const seenCommentIds = new Set<string>();
+  for (const comment of issue.comments.nodes) {
+    if (comment) {
+      seenCommentIds.add(comment.id);
+    }
+  }
+
+  let fallbackIssueComments: RestIssueComment[] = [];
+  if (issue.comments.totalCount > COMMENTS_TAIL_SIZE) {
+    const parsedRepo = parseRepoOwnerAndName(repoFullName);
+    if (parsedRepo) {
+      fallbackIssueComments = await fetchSingleIssueCommentsFallback(client, {
+        owner: parsedRepo.owner,
+        repoName: parsedRepo.repoName,
+        number: issue.number,
+        startIso,
+        seenNodeIds: seenCommentIds,
+      });
+    }
+  }
+
+  return {
+    kind: "issue",
+    repoFullName,
+    issue,
+    fallbackIssueComments,
+    fallbackReviewComments: [],
+  };
+}
+
+async function hydrateFetchedPullRequestNode(
+  client: GitHubHttpClient,
+  params: {
+    repoFullName: string;
+    pullRequest: GraphQLPullRequestNode;
+    startIso: string;
+    includeProjects: boolean;
+  },
+): Promise<FetchedIssueOrPrNode> {
+  const { repoFullName, pullRequest, startIso, includeProjects } = params;
+
+  if (
+    pullRequest.timelineItems.pageInfo.hasNextPage &&
+    pullRequest.timelineItems.pageInfo.endCursor
+  ) {
+    const more = await fetchRemainingTimelineNodes(client, {
+      nodeId: pullRequest.id,
+      startIso,
+      initialCursor: pullRequest.timelineItems.pageInfo.endCursor,
+      includeProjects,
+      isPullRequest: true,
+    });
+    pullRequest.timelineItems.nodes.push(...more);
+  }
+
+  const seenIssueCommentIds = new Set<string>();
+  for (const comment of pullRequest.comments.nodes) {
+    if (comment) {
+      seenIssueCommentIds.add(comment.id);
+    }
+  }
+
+  const seenReviewCommentIds = new Set<string>();
+  let needsReviewCommentsFallback =
+    pullRequest.reviewThreads.pageInfo.hasNextPage;
+  for (const thread of pullRequest.reviewThreads.nodes) {
+    if (!thread) {
+      continue;
+    }
+    if (thread.comments.pageInfo.hasNextPage) {
+      needsReviewCommentsFallback = true;
+    }
+    for (const reviewComment of thread.comments.nodes) {
+      if (reviewComment) {
+        seenReviewCommentIds.add(reviewComment.id);
+      }
+    }
+  }
+
+  const parsedRepo = parseRepoOwnerAndName(repoFullName);
+  const [fallbackIssueComments, fallbackReviewComments] = await Promise.all([
+    pullRequest.comments.totalCount > COMMENTS_TAIL_SIZE && parsedRepo
+      ? fetchSingleIssueCommentsFallback(client, {
+          owner: parsedRepo.owner,
+          repoName: parsedRepo.repoName,
+          number: pullRequest.number,
+          startIso,
+          seenNodeIds: seenIssueCommentIds,
+        })
+      : Promise.resolve([]),
+    needsReviewCommentsFallback && parsedRepo
+      ? fetchSinglePullReviewCommentsFallback(client, {
+          owner: parsedRepo.owner,
+          repoName: parsedRepo.repoName,
+          number: pullRequest.number,
+          startIso,
+          seenNodeIds: seenReviewCommentIds,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  return {
+    kind: "pull_request",
+    repoFullName,
+    pullRequest,
+    fallbackIssueComments,
+    fallbackReviewComments,
+  };
+}
+
+export async function fetchRepoIssueOrPrByNumber(
+  client: GitHubHttpClient,
+  params: {
+    owner: string;
+    name: string;
+    number: number;
+    startIso: string;
+    includeProjects: boolean;
+  },
+): Promise<FetchedIssueOrPrNode | null> {
+  const query = buildFetchRepoIssueOrPrByNumberQuery(params.includeProjects);
+  const result = await client.graphql({
+    query,
+    variables: {
+      owner: params.owner,
+      name: params.name,
+      number: params.number,
+      startIso: params.startIso,
+    },
+    schema: fetchRepoIssueOrPrByNumberGraphQLResponseSchema,
+    allowPartialErrors: true,
+  });
+
+  const fatalErrors = result.errors.filter(
+    (error) => error.type !== "NOT_FOUND",
+  );
+  if (fatalErrors.length > 0) {
+    const summary = fatalErrors
+      .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+      .join("; ");
+    throw new GitHubApiError({
+      message: `Failed to fetch ${params.owner}/${params.name}#${params.number}: ${summary}`,
+      status: 200,
+      url: client.graphqlUrl,
+      graphqlErrors: fatalErrors,
+    });
+  }
+
+  const repoData = result.data.repository;
+  const target = repoData?.issueOrPullRequest;
+  if (!repoData || !target) {
+    return null;
+  }
+
+  if (target.__typename === "Issue" && "number" in target) {
+    return hydrateFetchedIssueNode(client, {
+      repoFullName: repoData.nameWithOwner,
+      issue: target,
+      startIso: params.startIso,
+      includeProjects: params.includeProjects,
+    });
+  }
+
+  if (target.__typename === "PullRequest" && "number" in target) {
+    return hydrateFetchedPullRequestNode(client, {
+      repoFullName: repoData.nameWithOwner,
+      pullRequest: target,
+      startIso: params.startIso,
+      includeProjects: params.includeProjects,
+    });
+  }
+
+  return null;
+}
+
+export async function fetchIssueAndPrNodes(
+  client: GitHubHttpClient,
+  params: {
+    nodeIds: readonly string[];
+    startIso: string;
+    includeProjects: boolean;
+  },
+): Promise<FetchIssueAndPrNodesResult> {
+  const uniqueIds = [...new Set(params.nodeIds)];
+  const query = buildFetchIssueAndPrNodesQuery(params.includeProjects);
+  const fetchedNodes: FetchedIssueOrPrNode[] = [];
+  const missingIds: string[] = [];
+  const warnings: ActivityWarning[] = [];
+
+  for (let offset = 0; offset < uniqueIds.length; offset += NODE_BATCH_SIZE) {
+    const batch = uniqueIds.slice(offset, offset + NODE_BATCH_SIZE);
+    const result = await client.graphql({
+      query,
+      variables: { nodeIds: batch, startIso: params.startIso },
+      schema: fetchIssueAndPrNodesGraphQLResponseSchema,
+      allowPartialErrors: true,
+    });
+
+    const fatalErrors = result.errors.filter(
+      (error) => error.type !== "NOT_FOUND",
+    );
+    if (fatalErrors.length > 0) {
+      const summary = fatalErrors
+        .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+        .join("; ");
+      throw new GitHubApiError({
+        message: `Failed to fetch Issue/PR nodes: ${summary}`,
+        status: 200,
+        url: client.graphqlUrl,
+        graphqlErrors: fatalErrors,
+      });
+    }
+
+    for (let i = 0; i < batch.length; i++) {
+      const requestedId = batch[i]!;
+      const node = result.data.nodes[i];
+      if (!node) {
+        missingIds.push(requestedId);
+        continue;
+      }
+
+      if (node.__typename === "Issue" && "repository" in node) {
+        fetchedNodes.push(
+          await hydrateFetchedIssueNode(client, {
+            repoFullName: node.repository.nameWithOwner,
+            issue: node,
+            startIso: params.startIso,
+            includeProjects: params.includeProjects,
+          }),
+        );
+        continue;
+      }
+
+      if (node.__typename === "PullRequest" && "repository" in node) {
+        fetchedNodes.push(
+          await hydrateFetchedPullRequestNode(client, {
+            repoFullName: node.repository.nameWithOwner,
+            pullRequest: node,
+            startIso: params.startIso,
+            includeProjects: params.includeProjects,
+          }),
+        );
+        continue;
+      }
+
+      missingIds.push(requestedId);
+    }
+  }
+
+  if (missingIds.length > 0) {
+    warnings.push({
+      code: "NOT_FOUND_NODES",
+      message: `Skipped ${missingIds.length} unavailable or non-Issue/PR node(s): ${missingIds.join(", ")}`,
+    });
+  }
+
+  return {
+    nodes: fetchedNodes,
+    missingIds,
+    warnings,
+  };
 }
 
 export async function scanRepositoryWork(
