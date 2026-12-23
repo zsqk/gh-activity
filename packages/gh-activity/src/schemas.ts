@@ -54,7 +54,7 @@ export const clientConfigSchema = z.object({
 });
 
 export const dailyActivityQuerySchema = z.object({
-  org: nonEmptyString,
+  org: nonEmptyString.optional(),
   username: nonEmptyString,
   date: z
     .string()

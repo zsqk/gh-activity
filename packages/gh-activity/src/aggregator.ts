@@ -1,6 +1,12 @@
-import { createTokenProvider, type TokenProvider } from "./auth.ts";
+import {
+  createTokenProvider,
+  resolveFineGrainedPatDefaultOwner,
+  resolveGitHubActionsContext,
+  type TokenProvider,
+} from "./auth.ts";
 import { collectRepoBranchPushes } from "./collectors/branch-push.ts";
 import {
+  fetchSingleRepository,
   fetchUserContentEditsBatch,
   listActiveOrgRepositories,
   scanRepositoryWork,
@@ -567,13 +573,30 @@ export function createGitHubActivityClient(
     );
   }
 
-  const apiBaseUrl = parsedConfig.data.apiBaseUrl ?? DEFAULT_API_BASE_URL;
-  const graphqlUrl = parsedConfig.data.graphqlUrl ?? DEFAULT_GRAPHQL_URL;
+  const actionsContext =
+    config.auth.type === "github-actions"
+      ? resolveGitHubActionsContext(config.auth)
+      : undefined;
+
+  const apiBaseUrl =
+    parsedConfig.data.apiBaseUrl ??
+    actionsContext?.apiBaseUrl ??
+    DEFAULT_API_BASE_URL;
+  const graphqlUrl =
+    parsedConfig.data.graphqlUrl ??
+    actionsContext?.graphqlUrl ??
+    DEFAULT_GRAPHQL_URL;
   const userAgent = parsedConfig.data.userAgent ?? DEFAULT_USER_AGENT;
   const concurrency = parsedConfig.data.concurrency ?? DEFAULT_CONCURRENCY;
   const defaultIncludeProjects = parsedConfig.data.includeProjects ?? false;
   const fetchImpl = config.fetch ?? globalThis.fetch;
   const now = config.now ?? Date.now;
+
+  if (defaultIncludeProjects && config.auth.type === "github-actions") {
+    throw new ValidationError(
+      'includeProjects is not supported with auth.type "github-actions" because Actions GITHUB_TOKEN cannot be granted Projects V2 permissions; use "fine-grained-pat" or "github-app" instead',
+    );
+  }
 
   const tokenProvider: TokenProvider = createTokenProvider({
     auth: config.auth,
@@ -582,6 +605,52 @@ export function createGitHubActivityClient(
     fetchImpl,
     now,
   });
+
+  function assertProjectsSupported(includeProjects: boolean): void {
+    if (includeProjects && config.auth.type === "github-actions") {
+      throw new ValidationError(
+        'includeProjects is not supported with auth.type "github-actions" because Actions GITHUB_TOKEN cannot be granted Projects V2 permissions; use "fine-grained-pat" or "github-app" instead',
+      );
+    }
+  }
+
+  function resolveEffectiveOwner(explicitOrg?: string): string | undefined {
+    const trimmedExplicit = explicitOrg?.trim()
+      ? explicitOrg.trim()
+      : undefined;
+
+    if (config.auth.type === "github-actions") {
+      const boundOwner = actionsContext?.repository?.owner;
+      if (
+        trimmedExplicit !== undefined &&
+        boundOwner !== undefined &&
+        trimmedExplicit.toLowerCase() !== boundOwner.toLowerCase()
+      ) {
+        throw new ValidationError(
+          `GitHub Actions GITHUB_TOKEN is scoped to "${actionsContext?.repository?.fullName}" and cannot query owner "${trimmedExplicit}"`,
+        );
+      }
+      return trimmedExplicit ?? boundOwner;
+    }
+
+    if (config.auth.type === "fine-grained-pat") {
+      const boundOwner = config.auth.owner?.trim()
+        ? config.auth.owner.trim()
+        : undefined;
+      if (
+        trimmedExplicit !== undefined &&
+        boundOwner !== undefined &&
+        trimmedExplicit.toLowerCase() !== boundOwner.toLowerCase()
+      ) {
+        throw new ValidationError(
+          `Fine-grained PAT is bound to resource owner "${boundOwner}" and cannot query owner "${trimmedExplicit}"`,
+        );
+      }
+      return trimmedExplicit ?? resolveFineGrainedPatDefaultOwner(config.auth);
+    }
+
+    return trimmedExplicit;
+  }
 
   return {
     async getUserDailyActivity(
@@ -594,12 +663,20 @@ export function createGitHubActivityClient(
         );
       }
 
-      const org = parsedQuery.data.org;
+      const includeProjects =
+        parsedQuery.data.includeProjects ?? defaultIncludeProjects;
+      assertProjectsSupported(includeProjects);
+
+      const org = resolveEffectiveOwner(parsedQuery.data.org);
+      if (!org) {
+        throw new ValidationError(
+          'Option "org" is required for getUserDailyActivity (unless bound via auth.owner or GITHUB_REPOSITORY)',
+        );
+      }
+
       const username = parsedQuery.data.username;
       const normalizedTarget = username.toLowerCase();
       const timeZone = parsedQuery.data.timeZone ?? DEFAULT_TIME_ZONE;
-      const includeProjects =
-        parsedQuery.data.includeProjects ?? defaultIncludeProjects;
 
       // Step 1: Resolve target day window in UTC
       const window = resolveDayWindow(parsedQuery.data.date, timeZone);
@@ -614,15 +691,75 @@ export function createGitHubActivityClient(
         signal: query.signal,
       });
 
-      // Step 2: Filter active org repositories
-      const { scannedRepos, activeRepos } = await listActiveOrgRepositories(
-        httpClient,
-        {
+      // Step 2: Discover active repositories (single-repo direct lookup for github-actions; org/user scan otherwise)
+      let scannedRepos: number;
+      let activeRepos: Awaited<
+        ReturnType<typeof listActiveOrgRepositories>
+      >["activeRepos"];
+
+      if (config.auth.type === "github-actions") {
+        const boundRepo = actionsContext?.repository;
+        const requestedRepos = parsedQuery.data.repos;
+        let targetRepoName: string;
+
+        if (requestedRepos && requestedRepos.length > 0) {
+          const uniqueMap = new Map<string, string>();
+          for (const r of requestedRepos) {
+            const trimmed = r.trim();
+            if (!uniqueMap.has(trimmed.toLowerCase())) {
+              uniqueMap.set(trimmed.toLowerCase(), trimmed);
+            }
+          }
+          const uniqueRepos = [...uniqueMap.values()];
+
+          if (boundRepo) {
+            const mismatch = uniqueRepos.find(
+              (r) => r.toLowerCase() !== boundRepo.repo.toLowerCase(),
+            );
+            if (mismatch) {
+              throw new ValidationError(
+                `GitHub Actions GITHUB_TOKEN is scoped exclusively to "${boundRepo.fullName}" and cannot scan repository "${mismatch}"`,
+              );
+            }
+            targetRepoName = boundRepo.repo;
+          } else {
+            if (uniqueRepos.length !== 1) {
+              throw new ValidationError(
+                'GitHub Actions GITHUB_TOKEN is scoped to a single repository: pass exactly one repository in "repos" or set auth.repository / GITHUB_REPOSITORY',
+              );
+            }
+            targetRepoName = uniqueRepos[0]!;
+          }
+        } else {
+          if (!boundRepo) {
+            throw new ValidationError(
+              'GitHub Actions GITHUB_TOKEN is scoped to a single repository: set GITHUB_REPOSITORY, auth.repository, or pass a single repository in "repos"',
+            );
+          }
+          targetRepoName = boundRepo.repo;
+        }
+
+        const singleResult = await fetchSingleRepository(httpClient, {
+          owner: org,
+          name: targetRepoName,
+          startMs: window.startMs,
+        });
+        scannedRepos = singleResult.scannedRepos;
+        activeRepos = singleResult.activeRepos;
+      } else {
+        const listResult = await listActiveOrgRepositories(httpClient, {
           org,
           startMs: window.startMs,
-          repoFilter: parsedQuery.data.repos,
-        },
-      );
+          ...(parsedQuery.data.repos !== undefined
+            ? { repoFilter: parsedQuery.data.repos }
+            : {}),
+          allowUserFallback:
+            config.auth.type === "fine-grained-pat" ||
+            config.auth.type === "token",
+        });
+        scannedRepos = listResult.scannedRepos;
+        activeRepos = listResult.activeRepos;
+      }
 
       const warnings: ActivityWarning[] = [];
 
@@ -715,27 +852,45 @@ export function createGitHubActivityClient(
   };
 }
 
+function extractClientConfig(
+  options: GitHubActivityClientConfig,
+): GitHubActivityClientConfig {
+  return {
+    auth: options.auth,
+    ...(options.apiBaseUrl !== undefined
+      ? { apiBaseUrl: options.apiBaseUrl }
+      : {}),
+    ...(options.graphqlUrl !== undefined
+      ? { graphqlUrl: options.graphqlUrl }
+      : {}),
+    ...(options.userAgent !== undefined
+      ? { userAgent: options.userAgent }
+      : {}),
+    ...(options.concurrency !== undefined
+      ? { concurrency: options.concurrency }
+      : {}),
+    ...(options.includeProjects !== undefined
+      ? { includeProjects: options.includeProjects }
+      : {}),
+    ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  };
+}
+
 export async function getUserDailyActivity(
   options: GetUserDailyActivityOptions,
 ): Promise<DailyActivityResult> {
-  const client = createGitHubActivityClient({
-    auth: options.auth,
-    apiBaseUrl: options.apiBaseUrl,
-    graphqlUrl: options.graphqlUrl,
-    userAgent: options.userAgent,
-    concurrency: options.concurrency,
-    includeProjects: options.includeProjects,
-    fetch: options.fetch,
-    now: options.now,
-  });
+  const client = createGitHubActivityClient(extractClientConfig(options));
 
   return client.getUserDailyActivity({
-    org: options.org,
+    ...(options.org !== undefined ? { org: options.org } : {}),
     username: options.username,
     date: options.date,
-    timeZone: options.timeZone,
-    repos: options.repos,
-    includeProjects: options.includeProjects,
-    signal: options.signal,
+    ...(options.timeZone !== undefined ? { timeZone: options.timeZone } : {}),
+    ...(options.repos !== undefined ? { repos: options.repos } : {}),
+    ...(options.includeProjects !== undefined
+      ? { includeProjects: options.includeProjects }
+      : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
   });
 }

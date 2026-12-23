@@ -78,13 +78,17 @@ export interface GitHubActivityClientConfig {
 }
 
 export interface DailyActivityQuery {
-  org: string;
+  /**
+   * Target GitHub organization or user owner login.
+   * Optional when bound via `auth.owner` (`fine-grained-pat`) or `repository` / `GITHUB_REPOSITORY` (`github-actions`).
+   */
+  org?: string;
   username: string;
   /** Target natural date in YYYY-MM-DD format. */
   date: string;
   /** IANA timezone name for natural-day boundaries (defaults to Asia/Singapore). */
   timeZone?: string;
-  /** Optional subset of repository names within the org to scan. */
+  /** Optional subset of repository names within the owner namespace to scan. */
   repos?: readonly string[];
   /** Override client-level includeProjects setting for this query. */
   includeProjects?: boolean;
