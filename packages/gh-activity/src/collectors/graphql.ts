@@ -1,0 +1,904 @@
+import {
+  COMMENTS_TAIL_SIZE,
+  EDIT_BATCH_SIZE,
+  ISSUE_PR_PAGE_SIZE,
+  REPO_PAGE_SIZE,
+  REST_PAGE_SIZE,
+  REVIEWS_TAIL_SIZE,
+  REVIEW_THREADS_TAIL_SIZE,
+  REVIEW_THREAD_COMMENTS_TAIL_SIZE,
+  TIMELINE_PAGE_SIZE,
+  USER_CONTENT_EDITS_PAGE_SIZE,
+} from "../constants.ts";
+import { GitHubApiError } from "../errors.ts";
+import type { GitHubHttpClient, GraphQLResult } from "../github-client.ts";
+import {
+  fetchContentEditsGraphQLResponseSchema,
+  fetchSingleNodeEditsGraphQLResponseSchema,
+  orgReposGraphQLResponseSchema,
+  restIssueCommentsResponseSchema,
+  restPullReviewCommentsResponseSchema,
+  scanRepoWorkGraphQLResponseSchema,
+  timelinePageGraphQLResponseSchema,
+  type GraphQLIssueNode,
+  type GraphQLPullRequestNode,
+  type OrgReposGraphQLResponse,
+  type RawEditNode,
+  type RawTimelineNode,
+  type RestIssueComment,
+  type RestPullReviewComment,
+  type ScanRepoWorkGraphQLResponse,
+} from "../schemas.ts";
+import type { ActivityWarning } from "../types.ts";
+
+export interface ActiveRepo {
+  name: string;
+  fullName: string;
+  updatedAt: string;
+  pushedAt: string | null;
+  defaultBranch: string | null;
+}
+
+export interface ListActiveReposResult {
+  scannedRepos: number;
+  activeRepos: ActiveRepo[];
+}
+
+export interface RepoWorkScanResult {
+  repo: ActiveRepo;
+  issues: GraphQLIssueNode[];
+  pullRequests: GraphQLPullRequestNode[];
+  fallbackIssueComments: RestIssueComment[];
+  fallbackReviewComments: RestPullReviewComment[];
+}
+
+export interface NodeEditHistory {
+  includesCreatedEdit: boolean;
+  edits: RawEditNode[];
+}
+
+export interface FetchEditsResult {
+  editsByNodeId: Map<string, NodeEditHistory>;
+  warnings: ActivityWarning[];
+}
+
+const LIST_ORG_REPOS_QUERY = `
+query ListOrgRepos($org: String!, $cursor: String) {
+  organization(login: $org) {
+    repositories(
+      first: ${REPO_PAGE_SIZE}
+      after: $cursor
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name
+        updatedAt
+        pushedAt
+        defaultBranchRef { name }
+      }
+    }
+  }
+}
+`;
+
+function buildTimelineFragments(
+  includeProjects: boolean,
+  isPullRequest: boolean,
+): string {
+  const projectFragment = includeProjects
+    ? `... on ProjectV2ItemStatusChangedEvent { createdAt actor { login } previousStatus status }`
+    : "";
+
+  const commonFragments = `
+    __typename
+    ... on RenamedTitleEvent { createdAt actor { login } previousTitle currentTitle }
+    ... on LabeledEvent { createdAt actor { login } label { name } }
+    ... on UnlabeledEvent { createdAt actor { login } label { name } }
+    ... on AssignedEvent {
+      createdAt
+      actor { login }
+      assignee {
+        ... on User { login }
+        ... on Bot { login }
+        ... on Mannequin { login }
+      }
+    }
+    ... on UnassignedEvent {
+      createdAt
+      actor { login }
+      assignee {
+        ... on User { login }
+        ... on Bot { login }
+        ... on Mannequin { login }
+      }
+    }
+    ... on MilestonedEvent { createdAt actor { login } milestoneTitle }
+    ... on DemilestonedEvent { createdAt actor { login } milestoneTitle }
+    ... on ClosedEvent { createdAt actor { login } stateReason }
+    ... on ReopenedEvent { createdAt actor { login } }
+    ... on LockedEvent { createdAt actor { login } }
+    ... on UnlockedEvent { createdAt actor { login } }
+    ${projectFragment}
+  `;
+
+  if (!isPullRequest) {
+    return commonFragments;
+  }
+
+  return `
+    ${commonFragments}
+    ... on ReviewRequestedEvent {
+      createdAt
+      actor { login }
+      requestedReviewer {
+        ... on User { login }
+        ... on Team { slug }
+        ... on Bot { login }
+        ... on Mannequin { login }
+      }
+    }
+    ... on ReviewRequestRemovedEvent {
+      createdAt
+      actor { login }
+      requestedReviewer {
+        ... on User { login }
+        ... on Team { slug }
+        ... on Bot { login }
+        ... on Mannequin { login }
+      }
+    }
+    ... on ReadyForReviewEvent { createdAt actor { login } }
+    ... on ConvertToDraftEvent { createdAt actor { login } }
+    ... on BaseRefChangedEvent { createdAt actor { login } previousRefName currentRefName }
+    ... on MergedEvent { createdAt actor { login } mergeRefName }
+  `;
+}
+
+function buildScanRepoWorkQuery(includeProjects: boolean): string {
+  const issueTimeline = buildTimelineFragments(includeProjects, false);
+  const prTimeline = buildTimelineFragments(includeProjects, true);
+
+  return `
+query ScanRepoWork(
+  $owner: String!
+  $name: String!
+  $startIso: DateTime!
+  $issueCursor: String
+  $prCursor: String
+  $includeIssues: Boolean!
+  $includePrs: Boolean!
+) {
+  repository(owner: $owner, name: $name) {
+    issues(
+      first: ${ISSUE_PR_PAGE_SIZE}
+      after: $issueCursor
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) @include(if: $includeIssues) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        number
+        title
+        url
+        body
+        createdAt
+        updatedAt
+        lastEditedAt
+        includesCreatedEdit
+        author { login }
+        labels(first: 50) { nodes { name } }
+        assignees(first: 20) { nodes { login } }
+        milestone { title }
+        comments(last: ${COMMENTS_TAIL_SIZE}) {
+          totalCount
+          nodes {
+            id
+            url
+            body
+            createdAt
+            lastEditedAt
+            includesCreatedEdit
+            author { login }
+          }
+        }
+        timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            ${issueTimeline}
+          }
+        }
+      }
+    }
+
+    pullRequests(
+      first: ${ISSUE_PR_PAGE_SIZE}
+      after: $prCursor
+      orderBy: { field: UPDATED_AT, direction: DESC }
+    ) @include(if: $includePrs) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        number
+        title
+        url
+        body
+        headRefName
+        baseRefName
+        isDraft
+        createdAt
+        updatedAt
+        closedAt
+        mergedAt
+        lastEditedAt
+        includesCreatedEdit
+        author { login }
+        labels(first: 50) { nodes { name } }
+        assignees(first: 20) { nodes { login } }
+        milestone { title }
+        reviewRequests(first: 20) {
+          nodes {
+            requestedReviewer {
+              ... on User { login }
+              ... on Team { slug }
+              ... on Bot { login }
+              ... on Mannequin { login }
+            }
+          }
+        }
+        comments(last: ${COMMENTS_TAIL_SIZE}) {
+          totalCount
+          nodes {
+            id
+            url
+            body
+            createdAt
+            lastEditedAt
+            includesCreatedEdit
+            author { login }
+          }
+        }
+        reviews(last: ${REVIEWS_TAIL_SIZE}) {
+          nodes {
+            id
+            url
+            state
+            body
+            submittedAt
+            lastEditedAt
+            includesCreatedEdit
+            author { login }
+          }
+        }
+        reviewThreads(last: ${REVIEW_THREADS_TAIL_SIZE}) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            comments(last: ${REVIEW_THREAD_COMMENTS_TAIL_SIZE}) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                url
+                path
+                body
+                createdAt
+                lastEditedAt
+                includesCreatedEdit
+                author { login }
+              }
+            }
+          }
+        }
+        timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            ${prTimeline}
+          }
+        }
+      }
+    }
+  }
+}
+`;
+}
+
+function buildTimelinePaginationQuery(
+  includeProjects: boolean,
+  isPullRequest: boolean,
+): string {
+  const targetType = isPullRequest ? "PullRequest" : "Issue";
+  const fragments = buildTimelineFragments(includeProjects, isPullRequest);
+
+  return `
+query FetchMoreTimeline($id: ID!, $startIso: DateTime!, $cursor: String!) {
+  node(id: $id) {
+    ... on ${targetType} {
+      timelineItems(first: ${TIMELINE_PAGE_SIZE}, since: $startIso, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          ${fragments}
+        }
+      }
+    }
+  }
+}
+`;
+}
+
+const FETCH_CONTENT_EDITS_QUERY = `
+query FetchContentEdits($nodeIds: [ID!]!) {
+  nodes(ids: $nodeIds) {
+    __typename
+    ... on Issue {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequest {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on IssueComment {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequestReview {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequestReviewComment {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+  }
+}
+`;
+
+const FETCH_MORE_NODE_EDITS_QUERY = `
+query FetchMoreNodeEdits($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    __typename
+    ... on Issue {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequest {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on IssueComment {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequestReview {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+    ... on PullRequestReviewComment {
+      id
+      includesCreatedEdit
+      userContentEdits(first: ${USER_CONTENT_EDITS_PAGE_SIZE}, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editedAt deletedAt diff editor { login } }
+      }
+    }
+  }
+}
+`;
+
+export async function listActiveOrgRepositories(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    startMs: number;
+    repoFilter?: readonly string[];
+  },
+): Promise<ListActiveReposResult> {
+  const filterSet = params.repoFilter
+    ? new Set(params.repoFilter.map((name) => name.toLowerCase()))
+    : null;
+  const matchedFilterNames = new Set<string>();
+
+  let cursor: string | null = null;
+  let scannedRepos = 0;
+  const activeRepos: ActiveRepo[] = [];
+
+  while (true) {
+    const currentCursor: string | null = cursor;
+    const result: GraphQLResult<OrgReposGraphQLResponse> = await client.graphql(
+      {
+        query: LIST_ORG_REPOS_QUERY,
+        variables: { org: params.org, cursor: currentCursor },
+        schema: orgReposGraphQLResponseSchema,
+      },
+    );
+
+    const orgData = result.data.organization;
+    if (!orgData) {
+      throw new GitHubApiError({
+        message: `GitHub organization "${params.org}" not found or inaccessible`,
+        status: 404,
+        url: client.graphqlUrl,
+      });
+    }
+
+    const { nodes, pageInfo } = orgData.repositories;
+    let reachedOlderUpdatedAt = false;
+
+    for (const node of nodes) {
+      if (!node) {
+        continue;
+      }
+      scannedRepos += 1;
+
+      const updatedMs = Date.parse(node.updatedAt);
+      const pushedMs = node.pushedAt ? Date.parse(node.pushedAt) : Number.NaN;
+      const isUpdatedActive =
+        !Number.isNaN(updatedMs) && updatedMs >= params.startMs;
+      const isPushedActive =
+        !Number.isNaN(pushedMs) && pushedMs >= params.startMs;
+
+      if (!isUpdatedActive) {
+        reachedOlderUpdatedAt = true;
+      }
+
+      if (!isUpdatedActive && !isPushedActive) {
+        continue;
+      }
+
+      const lowerName = node.name.toLowerCase();
+      if (filterSet) {
+        if (!filterSet.has(lowerName)) {
+          continue;
+        }
+        matchedFilterNames.add(lowerName);
+      }
+
+      activeRepos.push({
+        name: node.name,
+        fullName: `${params.org}/${node.name}`,
+        updatedAt: node.updatedAt,
+        pushedAt: node.pushedAt,
+        defaultBranch: node.defaultBranchRef?.name ?? null,
+      });
+    }
+
+    const foundAllFiltered =
+      filterSet !== null && matchedFilterNames.size >= filterSet.size;
+    if (
+      !pageInfo.hasNextPage ||
+      !pageInfo.endCursor ||
+      reachedOlderUpdatedAt ||
+      foundAllFiltered
+    ) {
+      break;
+    }
+
+    cursor = pageInfo.endCursor;
+  }
+
+  return { scannedRepos, activeRepos };
+}
+
+async function fetchRemainingTimelineNodes(
+  client: GitHubHttpClient,
+  params: {
+    nodeId: string;
+    startIso: string;
+    initialCursor: string;
+    includeProjects: boolean;
+    isPullRequest: boolean;
+  },
+): Promise<RawTimelineNode[]> {
+  const query = buildTimelinePaginationQuery(
+    params.includeProjects,
+    params.isPullRequest,
+  );
+  const extraNodes: RawTimelineNode[] = [];
+  let cursor: string | null = params.initialCursor;
+
+  while (cursor) {
+    const currentCursor: string = cursor;
+    const res = await client.graphql({
+      query,
+      variables: {
+        id: params.nodeId,
+        startIso: params.startIso,
+        cursor: currentCursor,
+      },
+      schema: timelinePageGraphQLResponseSchema,
+    });
+
+    const timeline = res.data.node?.timelineItems;
+    if (!timeline) {
+      break;
+    }
+
+    for (const item of timeline.nodes) {
+      if (item) {
+        extraNodes.push(item);
+      }
+    }
+
+    cursor = timeline.pageInfo.hasNextPage ? timeline.pageInfo.endCursor : null;
+  }
+
+  return extraNodes;
+}
+
+async function fetchRepoIssueCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    repoName: string;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestIssueComment[]> {
+  const collected: RestIssueComment[] = [];
+  let nextPathOrUrl: string | null =
+    `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/issues/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`;
+
+  while (nextPathOrUrl) {
+    const currentUrl: string = nextPathOrUrl;
+    const res = await client.restGet({
+      pathOrUrl: currentUrl,
+      schema: restIssueCommentsResponseSchema,
+    });
+
+    for (const comment of res.data) {
+      if (!params.seenNodeIds.has(comment.node_id)) {
+        collected.push(comment);
+      }
+    }
+
+    nextPathOrUrl = res.nextUrl;
+  }
+
+  return collected;
+}
+
+async function fetchRepoPullReviewCommentsFallback(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    repoName: string;
+    startIso: string;
+    seenNodeIds: ReadonlySet<string>;
+  },
+): Promise<RestPullReviewComment[]> {
+  const collected: RestPullReviewComment[] = [];
+  let nextPathOrUrl: string | null =
+    `/repos/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repoName)}/pulls/comments?since=${encodeURIComponent(params.startIso)}&per_page=${REST_PAGE_SIZE}`;
+
+  while (nextPathOrUrl) {
+    const currentUrl: string = nextPathOrUrl;
+    const res = await client.restGet({
+      pathOrUrl: currentUrl,
+      schema: restPullReviewCommentsResponseSchema,
+    });
+
+    for (const comment of res.data) {
+      if (!params.seenNodeIds.has(comment.node_id)) {
+        collected.push(comment);
+      }
+    }
+
+    nextPathOrUrl = res.nextUrl;
+  }
+
+  return collected;
+}
+
+export async function scanRepositoryWork(
+  client: GitHubHttpClient,
+  params: {
+    org: string;
+    repo: ActiveRepo;
+    startIso: string;
+    startMs: number;
+    includeProjects: boolean;
+  },
+): Promise<RepoWorkScanResult> {
+  const scanQuery = buildScanRepoWorkQuery(params.includeProjects);
+
+  const issues: GraphQLIssueNode[] = [];
+  const pullRequests: GraphQLPullRequestNode[] = [];
+  const seenIssueCommentIds = new Set<string>();
+  const seenReviewCommentIds = new Set<string>();
+
+  let includeIssues = true;
+  let includePrs = true;
+  let issueCursor: string | null = null;
+  let prCursor: string | null = null;
+  let needsIssueCommentsFallback = false;
+  let needsReviewCommentsFallback = false;
+
+  while (includeIssues || includePrs) {
+    const currentIssueCursor: string | null = issueCursor;
+    const currentPrCursor: string | null = prCursor;
+    const currentIncludeIssues: boolean = includeIssues;
+    const currentIncludePrs: boolean = includePrs;
+    const result: GraphQLResult<ScanRepoWorkGraphQLResponse> =
+      await client.graphql({
+        query: scanQuery,
+        variables: {
+          owner: params.org,
+          name: params.repo.name,
+          startIso: params.startIso,
+          issueCursor: currentIssueCursor,
+          prCursor: currentPrCursor,
+          includeIssues: currentIncludeIssues,
+          includePrs: currentIncludePrs,
+        },
+        schema: scanRepoWorkGraphQLResponseSchema,
+      });
+
+    const repoData = result.data.repository;
+    if (!repoData) {
+      break;
+    }
+
+    if (includeIssues && repoData.issues) {
+      let reachedOlder = false;
+      for (const issue of repoData.issues.nodes) {
+        if (!issue) {
+          continue;
+        }
+        if (Date.parse(issue.updatedAt) < params.startMs) {
+          reachedOlder = true;
+          break;
+        }
+        if (issue.comments.totalCount > COMMENTS_TAIL_SIZE) {
+          needsIssueCommentsFallback = true;
+        }
+        for (const comment of issue.comments.nodes) {
+          if (comment) {
+            seenIssueCommentIds.add(comment.id);
+          }
+        }
+        issues.push(issue);
+      }
+
+      if (
+        reachedOlder ||
+        !repoData.issues.pageInfo.hasNextPage ||
+        !repoData.issues.pageInfo.endCursor
+      ) {
+        includeIssues = false;
+      } else {
+        issueCursor = repoData.issues.pageInfo.endCursor;
+      }
+    } else {
+      includeIssues = false;
+    }
+
+    if (includePrs && repoData.pullRequests) {
+      let reachedOlder = false;
+      for (const pr of repoData.pullRequests.nodes) {
+        if (!pr) {
+          continue;
+        }
+        if (Date.parse(pr.updatedAt) < params.startMs) {
+          reachedOlder = true;
+          break;
+        }
+        if (pr.comments.totalCount > COMMENTS_TAIL_SIZE) {
+          needsIssueCommentsFallback = true;
+        }
+        for (const comment of pr.comments.nodes) {
+          if (comment) {
+            seenIssueCommentIds.add(comment.id);
+          }
+        }
+        if (pr.reviewThreads.pageInfo.hasNextPage) {
+          needsReviewCommentsFallback = true;
+        }
+        for (const thread of pr.reviewThreads.nodes) {
+          if (!thread) {
+            continue;
+          }
+          if (thread.comments.pageInfo.hasNextPage) {
+            needsReviewCommentsFallback = true;
+          }
+          for (const reviewComment of thread.comments.nodes) {
+            if (reviewComment) {
+              seenReviewCommentIds.add(reviewComment.id);
+            }
+          }
+        }
+        pullRequests.push(pr);
+      }
+
+      if (
+        reachedOlder ||
+        !repoData.pullRequests.pageInfo.hasNextPage ||
+        !repoData.pullRequests.pageInfo.endCursor
+      ) {
+        includePrs = false;
+      } else {
+        prCursor = repoData.pullRequests.pageInfo.endCursor;
+      }
+    } else {
+      includePrs = false;
+    }
+  }
+
+  // Paginate any Issue or PR whose timelineItems exceeded the first page since startIso
+  for (const issue of issues) {
+    if (
+      issue.timelineItems.pageInfo.hasNextPage &&
+      issue.timelineItems.pageInfo.endCursor
+    ) {
+      const more = await fetchRemainingTimelineNodes(client, {
+        nodeId: issue.id,
+        startIso: params.startIso,
+        initialCursor: issue.timelineItems.pageInfo.endCursor,
+        includeProjects: params.includeProjects,
+        isPullRequest: false,
+      });
+      issue.timelineItems.nodes.push(...more);
+    }
+  }
+
+  for (const pr of pullRequests) {
+    if (
+      pr.timelineItems.pageInfo.hasNextPage &&
+      pr.timelineItems.pageInfo.endCursor
+    ) {
+      const more = await fetchRemainingTimelineNodes(client, {
+        nodeId: pr.id,
+        startIso: params.startIso,
+        initialCursor: pr.timelineItems.pageInfo.endCursor,
+        includeProjects: params.includeProjects,
+        isPullRequest: true,
+      });
+      pr.timelineItems.nodes.push(...more);
+    }
+  }
+
+  const [fallbackIssueComments, fallbackReviewComments] = await Promise.all([
+    needsIssueCommentsFallback
+      ? fetchRepoIssueCommentsFallback(client, {
+          org: params.org,
+          repoName: params.repo.name,
+          startIso: params.startIso,
+          seenNodeIds: seenIssueCommentIds,
+        })
+      : Promise.resolve([]),
+    needsReviewCommentsFallback
+      ? fetchRepoPullReviewCommentsFallback(client, {
+          org: params.org,
+          repoName: params.repo.name,
+          startIso: params.startIso,
+          seenNodeIds: seenReviewCommentIds,
+        })
+      : Promise.resolve([]),
+  ]);
+
+  return {
+    repo: params.repo,
+    issues,
+    pullRequests,
+    fallbackIssueComments,
+    fallbackReviewComments,
+  };
+}
+
+export async function fetchUserContentEditsBatch(
+  client: GitHubHttpClient,
+  nodeIds: readonly string[],
+): Promise<FetchEditsResult> {
+  const uniqueIds = [...new Set(nodeIds)];
+  const editsByNodeId = new Map<string, NodeEditHistory>();
+  const warnings: ActivityWarning[] = [];
+
+  for (let offset = 0; offset < uniqueIds.length; offset += EDIT_BATCH_SIZE) {
+    const batch = uniqueIds.slice(offset, offset + EDIT_BATCH_SIZE);
+    const result = await client.graphql({
+      query: FETCH_CONTENT_EDITS_QUERY,
+      variables: { nodeIds: batch },
+      schema: fetchContentEditsGraphQLResponseSchema,
+      allowPartialErrors: true,
+    });
+
+    // Only allow partial NOT_FOUND errors (e.g. deleted comment); surface permission/fatal errors immediately
+    const fatalErrors = result.errors.filter(
+      (error) => error.type !== "NOT_FOUND",
+    );
+    if (fatalErrors.length > 0) {
+      const summary = fatalErrors
+        .map((e) => (e.type ? `[${e.type}] ${e.message}` : e.message))
+        .join("; ");
+      throw new GitHubApiError({
+        message: `Failed to fetch userContentEdits: ${summary}`,
+        status: 200,
+        url: client.graphqlUrl,
+        graphqlErrors: fatalErrors,
+      });
+    }
+
+    if (result.errors.length > 0) {
+      warnings.push({
+        code: "PARTIAL_EDIT_NODES",
+        message: `Skipped ${result.errors.length} unavailable node(s) when fetching userContentEdits`,
+      });
+    }
+
+    for (const node of result.data.nodes) {
+      if (!node?.id || !node.userContentEdits) {
+        continue;
+      }
+
+      const collectedEdits: RawEditNode[] = node.userContentEdits.nodes.filter(
+        (edit): edit is RawEditNode => edit !== null,
+      );
+
+      let cursor = node.userContentEdits.pageInfo.hasNextPage
+        ? node.userContentEdits.pageInfo.endCursor
+        : null;
+
+      while (cursor) {
+        const currentCursor: string = cursor;
+        const more = await client.graphql({
+          query: FETCH_MORE_NODE_EDITS_QUERY,
+          variables: { id: node.id, cursor: currentCursor },
+          schema: fetchSingleNodeEditsGraphQLResponseSchema,
+        });
+        const moreEdits = more.data.node?.userContentEdits;
+        if (!moreEdits) {
+          break;
+        }
+        for (const edit of moreEdits.nodes) {
+          if (edit) {
+            collectedEdits.push(edit);
+          }
+        }
+        cursor = moreEdits.pageInfo.hasNextPage
+          ? moreEdits.pageInfo.endCursor
+          : null;
+      }
+
+      editsByNodeId.set(node.id, {
+        includesCreatedEdit: node.includesCreatedEdit ?? false,
+        edits: collectedEdits,
+      });
+    }
+  }
+
+  return { editsByNodeId, warnings };
+}

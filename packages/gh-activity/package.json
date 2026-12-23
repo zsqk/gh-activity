@@ -1,0 +1,52 @@
+{
+  "name": "@zsqk/gh-activity",
+  "version": "0.1.0",
+  "description": "Stateless on-demand GitHub organization member daily activity collector",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zsqk/gh-activity.git",
+    "directory": "packages/gh-activity"
+  },
+  "homepage": "https://github.com/zsqk/gh-activity#readme",
+  "bugs": {
+    "url": "https://github.com/zsqk/gh-activity/issues"
+  },
+  "keywords": [
+    "github",
+    "github-app",
+    "activity",
+    "graphql",
+    "audit",
+    "typescript"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build": "pnpm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test 'src/**/!(*.speculative).test.ts'",
+    "test:full": "node --test 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "diff": "^9.0.0",
+    "zod": "^4.6.7"
+  }
+}
