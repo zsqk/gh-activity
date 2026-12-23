@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { MAX_CONCURRENCY } from "./constants.ts";
+import type { RawEditNode, RawTimelineNode } from "./types.ts";
 
 const nonEmptyString = z.string().trim().min(1);
 
@@ -526,10 +527,7 @@ export type FetchIssueAndPrNodesGraphQLResponse = z.infer<
 export type FetchRepoIssueOrPrByNumberGraphQLResponse = z.infer<
   typeof fetchRepoIssueOrPrByNumberGraphQLResponseSchema
 >;
-export type RawTimelineNode = NonNullable<
-  z.infer<typeof rawTimelineNodeSchema>
->;
-export type RawEditNode = z.infer<typeof rawEditNodeSchema>;
+export type { RawEditNode, RawTimelineNode };
 export type GraphQLIssueNode = NonNullable<
   z.infer<typeof graphqlIssueNodeSchema>
 >;

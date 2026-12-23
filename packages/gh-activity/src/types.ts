@@ -359,6 +359,31 @@ export interface DailyActivityResult {
   };
 }
 
+export interface RawTimelineNode {
+  __typename: string;
+  createdAt?: string;
+  actor?: { login: string } | null;
+  previousTitle?: string;
+  currentTitle?: string;
+  label?: { name: string } | null;
+  assignee?: { login?: string } | null;
+  milestoneTitle?: string;
+  stateReason?: string | null;
+  requestedReviewer?: { login?: string; slug?: string } | null;
+  previousRefName?: string;
+  currentRefName?: string;
+  mergeRefName?: string;
+  previousStatus?: string | null;
+  status?: string | null;
+}
+
+export interface RawEditNode {
+  editedAt: string;
+  deletedAt: string | null;
+  diff: string | null;
+  editor: { login: string } | null;
+}
+
 export interface GitHubActivityClient {
   getIssueOrPrActivity(
     query: IssueOrPrActivityQuery,

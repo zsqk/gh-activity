@@ -41,7 +41,6 @@ export {
   type ResolveBodyAndDiffsResult,
   type ResolvedBodyDiff,
 } from "./transformers/text-diff.ts";
-export type { RawEditNode, RawTimelineNode } from "./schemas.ts";
 export type {
   ActivityWarning,
   BranchCommitsPushedEvent,
@@ -76,5 +75,7 @@ export type {
   MetaValue,
   NodesActivityQuery,
   NodesActivityResult,
+  RawEditNode,
+  RawTimelineNode,
   TimeWindow,
 } from "./types.ts";
