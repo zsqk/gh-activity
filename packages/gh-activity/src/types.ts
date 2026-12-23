@@ -214,6 +214,7 @@ export interface ActivityWarning {
     | "COMPARE_UNAVAILABLE"
     | "MISSING_DEFAULT_BRANCH"
     | "PARTIAL_EDIT_NODES"
+    | "NOT_FOUND_NODES"
     | "ACTIVITY_UNAVAILABLE";
   repo?: string;
   message: string;

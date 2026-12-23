@@ -271,95 +271,147 @@ const graphqlReviewThreadCommentSchema = z
   })
   .nullable();
 
-const graphqlIssueNodeSchema = z
-  .object({
-    id: z.string(),
-    number: z.number().int(),
-    title: z.string(),
-    url: z.string(),
-    body: z.string(),
-    createdAt: z.string(),
-    updatedAt: z.string(),
-    lastEditedAt: z.string().nullable(),
-    includesCreatedEdit: z.boolean(),
-    author: actorSchema,
-    labels: z.object({
-      nodes: z.array(z.object({ name: z.string() }).nullable()),
-    }),
-    assignees: z.object({
-      nodes: z.array(z.object({ login: z.string() }).nullable()),
-    }),
-    milestone: z.object({ title: z.string() }).nullable(),
-    comments: z.object({
-      totalCount: z.number().int(),
-      nodes: z.array(graphqlCommentNodeSchema),
-    }),
-    timelineItems: z.object({
-      pageInfo: pageInfoSchema,
-      nodes: z.array(rawTimelineNodeSchema),
-    }),
-  })
-  .nullable();
+const graphqlIssueNodeObjectSchema = z.object({
+  id: z.string(),
+  number: z.number().int(),
+  title: z.string(),
+  url: z.string(),
+  body: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  lastEditedAt: z.string().nullable(),
+  includesCreatedEdit: z.boolean(),
+  author: actorSchema,
+  labels: z.object({
+    nodes: z.array(z.object({ name: z.string() }).nullable()),
+  }),
+  assignees: z.object({
+    nodes: z.array(z.object({ login: z.string() }).nullable()),
+  }),
+  milestone: z.object({ title: z.string() }).nullable(),
+  comments: z.object({
+    totalCount: z.number().int(),
+    nodes: z.array(graphqlCommentNodeSchema),
+  }),
+  timelineItems: z.object({
+    pageInfo: pageInfoSchema,
+    nodes: z.array(rawTimelineNodeSchema),
+  }),
+});
 
-const graphqlPullRequestNodeSchema = z
-  .object({
-    id: z.string(),
-    number: z.number().int(),
-    title: z.string(),
-    url: z.string(),
-    body: z.string(),
-    headRefName: z.string(),
-    baseRefName: z.string(),
-    isDraft: z.boolean(),
-    createdAt: z.string(),
-    updatedAt: z.string(),
-    closedAt: z.string().nullable(),
-    mergedAt: z.string().nullable(),
-    lastEditedAt: z.string().nullable(),
-    includesCreatedEdit: z.boolean(),
-    author: actorSchema,
-    labels: z.object({
-      nodes: z.array(z.object({ name: z.string() }).nullable()),
+const graphqlIssueNodeSchema = graphqlIssueNodeObjectSchema.nullable();
+
+const graphqlPullRequestNodeObjectSchema = z.object({
+  id: z.string(),
+  number: z.number().int(),
+  title: z.string(),
+  url: z.string(),
+  body: z.string(),
+  headRefName: z.string(),
+  baseRefName: z.string(),
+  isDraft: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  closedAt: z.string().nullable(),
+  mergedAt: z.string().nullable(),
+  lastEditedAt: z.string().nullable(),
+  includesCreatedEdit: z.boolean(),
+  author: actorSchema,
+  labels: z.object({
+    nodes: z.array(z.object({ name: z.string() }).nullable()),
+  }),
+  assignees: z.object({
+    nodes: z.array(z.object({ login: z.string() }).nullable()),
+  }),
+  milestone: z.object({ title: z.string() }).nullable(),
+  reviewRequests: z.object({
+    nodes: z.array(
+      z
+        .object({
+          requestedReviewer: reviewerSchema,
+        })
+        .nullable(),
+    ),
+  }),
+  comments: z.object({
+    totalCount: z.number().int(),
+    nodes: z.array(graphqlCommentNodeSchema),
+  }),
+  reviews: z.object({
+    nodes: z.array(graphqlReviewNodeSchema),
+  }),
+  reviewThreads: z.object({
+    pageInfo: pageInfoSchema,
+    nodes: z.array(
+      z
+        .object({
+          comments: z.object({
+            pageInfo: pageInfoSchema,
+            nodes: z.array(graphqlReviewThreadCommentSchema),
+          }),
+        })
+        .nullable(),
+    ),
+  }),
+  timelineItems: z.object({
+    pageInfo: pageInfoSchema,
+    nodes: z.array(rawTimelineNodeSchema),
+  }),
+});
+
+const graphqlPullRequestNodeSchema =
+  graphqlPullRequestNodeObjectSchema.nullable();
+
+const graphqlIssueWithRepoNodeSchema = graphqlIssueNodeObjectSchema.extend({
+  __typename: z.literal("Issue"),
+  repository: z.object({
+    nameWithOwner: z.string(),
+  }),
+});
+
+const graphqlPullRequestWithRepoNodeSchema =
+  graphqlPullRequestNodeObjectSchema.extend({
+    __typename: z.literal("PullRequest"),
+    repository: z.object({
+      nameWithOwner: z.string(),
     }),
-    assignees: z.object({
-      nodes: z.array(z.object({ login: z.string() }).nullable()),
-    }),
-    milestone: z.object({ title: z.string() }).nullable(),
-    reviewRequests: z.object({
-      nodes: z.array(
-        z
-          .object({
-            requestedReviewer: reviewerSchema,
-          })
-          .nullable(),
-      ),
-    }),
-    comments: z.object({
-      totalCount: z.number().int(),
-      nodes: z.array(graphqlCommentNodeSchema),
-    }),
-    reviews: z.object({
-      nodes: z.array(graphqlReviewNodeSchema),
-    }),
-    reviewThreads: z.object({
-      pageInfo: pageInfoSchema,
-      nodes: z.array(
-        z
-          .object({
-            comments: z.object({
-              pageInfo: pageInfoSchema,
-              nodes: z.array(graphqlReviewThreadCommentSchema),
-            }),
-          })
-          .nullable(),
-      ),
-    }),
-    timelineItems: z.object({
-      pageInfo: pageInfoSchema,
-      nodes: z.array(rawTimelineNodeSchema),
-    }),
-  })
-  .nullable();
+  });
+
+const graphqlUnknownNodeSchema = z.object({
+  __typename: z.string(),
+  id: z.string().optional(),
+});
+
+export const fetchIssueAndPrNodesGraphQLResponseSchema = z.object({
+  nodes: z.array(
+    z
+      .union([
+        graphqlIssueWithRepoNodeSchema,
+        graphqlPullRequestWithRepoNodeSchema,
+        graphqlUnknownNodeSchema,
+      ])
+      .nullable(),
+  ),
+});
+
+export const fetchRepoIssueOrPrByNumberGraphQLResponseSchema = z.object({
+  repository: z
+    .object({
+      nameWithOwner: z.string(),
+      issueOrPullRequest: z
+        .union([
+          graphqlIssueNodeObjectSchema.extend({
+            __typename: z.literal("Issue"),
+          }),
+          graphqlPullRequestNodeObjectSchema.extend({
+            __typename: z.literal("PullRequest"),
+          }),
+          graphqlUnknownNodeSchema,
+        ])
+        .nullable(),
+    })
+    .nullable(),
+});
 
 export const scanRepoWorkGraphQLResponseSchema = z.object({
   repository: z
@@ -434,6 +486,12 @@ export type SingleRepoMetaGraphQLResponse = z.infer<
 export type ScanRepoWorkGraphQLResponse = z.infer<
   typeof scanRepoWorkGraphQLResponseSchema
 >;
+export type FetchIssueAndPrNodesGraphQLResponse = z.infer<
+  typeof fetchIssueAndPrNodesGraphQLResponseSchema
+>;
+export type FetchRepoIssueOrPrByNumberGraphQLResponse = z.infer<
+  typeof fetchRepoIssueOrPrByNumberGraphQLResponseSchema
+>;
 export type RawTimelineNode = NonNullable<
   z.infer<typeof rawTimelineNodeSchema>
 >;
@@ -443,6 +501,12 @@ export type GraphQLIssueNode = NonNullable<
 >;
 export type GraphQLPullRequestNode = NonNullable<
   z.infer<typeof graphqlPullRequestNodeSchema>
+>;
+export type GraphQLIssueWithRepoNode = z.infer<
+  typeof graphqlIssueWithRepoNodeSchema
+>;
+export type GraphQLPullRequestWithRepoNode = z.infer<
+  typeof graphqlPullRequestWithRepoNodeSchema
 >;
 export type GraphQLCommentNode = NonNullable<
   z.infer<typeof graphqlCommentNodeSchema>
