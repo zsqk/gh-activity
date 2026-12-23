@@ -1,0 +1,77 @@
+name: Publish
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: publish-jsr
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      version: ${{ steps.version.outputs.version }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Check package version against JSR
+        id: version
+        run: node .github/scripts/check-jsr-version.mjs --package-dir packages/gh-activity --check-registry
+
+  publish:
+    needs: check-version
+    if: needs.check-version.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Build packages
+        run: pnpm run build
+
+      - name: Publish package
+        working-directory: packages/gh-activity
+        run: npx --yes jsr publish
+
+      - name: Write publish summary
+        env:
+          PKG_NAME: ${{ needs.check-version.outputs.name }}
+          PKG_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          printf 'Published `%s@%s` to JSR.\n' "$PKG_NAME" "$PKG_VERSION" >> "$GITHUB_STEP_SUMMARY"

@@ -4,16 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: "pnpm"
@@ -24,6 +35,9 @@ jobs:
       - name: Check formatting
         run: pnpm run format:check
 
+      - name: Check JSR version sync
+        run: node .github/scripts/check-jsr-version.mjs --package-dir packages/gh-activity
+
       - name: Typecheck
         run: pnpm run typecheck
 
@@ -32,3 +46,7 @@ jobs:
 
       - name: Build packages
         run: pnpm run build
+
+      - name: Validate JSR package
+        working-directory: packages/gh-activity
+        run: npx --yes jsr publish --dry-run
